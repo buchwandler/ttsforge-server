@@ -23,11 +23,18 @@ EXPECTED_V1_ROUTES = {
     ("POST", "/api/v1/sources/import"),
     ("GET", "/api/v1/sources/imports/{source_id}"),
     ("DELETE", "/api/v1/sources/imports/{source_id}"),
+    ("POST", "/api/v1/transfers/sources"),
+    ("GET", "/api/v1/transfers/sources/{source_id}"),
+    ("GET", "/api/v1/transfers/sources/{source_id}/content"),
+    ("POST", "/api/v1/transfers/profiles"),
+    ("GET", "/api/v1/transfers/profiles/{profile_id}"),
+    ("GET", "/api/v1/transfers/profiles/{profile_id}/content"),
     ("GET", "/api/v1/catalog/engines"),
     ("GET", "/api/v1/catalog/targets"),
     ("GET", "/api/v1/catalog/voices"),
     ("GET", "/api/v1/catalog/engine-options"),
     ("GET", "/api/v1/catalog/g2lex-files/{asset_id}/inspect"),
+    ("GET", "/api/v1/catalog/g2lex-files/{asset_id}/content"),
     ("GET", "/api/v1/catalog/lexicons"),
     ("GET", "/api/v1/catalog/lexicons/inspect"),
     ("POST", "/api/v1/catalog/g2lex-files"),
@@ -63,6 +70,8 @@ EXPECTED_V1_ROUTES = {
     ("GET", "/api/v1/jobs"),
     ("POST", "/api/v1/jobs"),
     ("GET", "/api/v1/jobs/{job_id}"),
+    ("GET", "/api/v1/artifacts/{artifact_id}"),
+    ("GET", "/api/v1/artifacts/{artifact_id}/content"),
     ("GET", "/api/v1/jobs/{job_id}/events"),
     ("POST", "/api/v1/jobs/{job_id}/cancel"),
     ("POST", "/api/v1/jobs/{job_id}/retry"),
@@ -171,6 +180,8 @@ def test_openapi_documents_typed_responses_bearer_and_public_health(
                 ("POST", "/api/v1/profiles/voice"),
                 ("POST", "/api/v1/catalog/g2lex-files"),
                 ("POST", "/api/v1/profiles/voice/document"),
+                ("POST", "/api/v1/transfers/sources"),
+                ("POST", "/api/v1/transfers/profiles"),
             }
             else "202"
             if method == "POST"
@@ -183,6 +194,17 @@ def test_openapi_documents_typed_responses_bearer_and_public_health(
         response = operation["responses"][success_code]
         if path in {"/api/v1/previews", "/api/v1/speech/synthesize"}:
             assert response["content"]["audio/wav"]["schema"] == {
+                "type": "string",
+                "format": "binary",
+            }
+            continue
+        if path in {
+            "/api/v1/catalog/g2lex-files/{asset_id}/content",
+            "/api/v1/transfers/sources/{source_id}/content",
+            "/api/v1/transfers/profiles/{profile_id}/content",
+            "/api/v1/artifacts/{artifact_id}/content",
+        }:
+            assert response["content"]["application/octet-stream"]["schema"] == {
                 "type": "string",
                 "format": "binary",
             }

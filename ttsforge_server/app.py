@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.metadata
+import ipaddress
 import json
 import logging
+import mimetypes
 import os
 import platform
 import re
@@ -18,6 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import (
     APIRouter,
@@ -38,7 +42,7 @@ from starlette.middleware.base import (
     BaseHTTPMiddleware,
     RequestResponseEndpoint,
 )
-from starlette.responses import Response
+from starlette.responses import FileResponse, Response
 from starlette.types import ASGIApp
 from ttsforge.application import (
     AudiobookApplicationService,
@@ -74,11 +78,13 @@ from ttsforge.readio_backend import ReadioAPI as readio_api
 from ttsforge.readio_backend import normalize_readio_error
 
 from .auth import require_bearer_token
+from .config import ServerMode, validate_external_configuration
 from .job_store import SqliteJobStore
 from .jobs import JobManager, JobRecord, JobState
 from .models import (
     ApiErrorResponseModel,
     AudiobookMetadataViewResponseModel,
+    AudiobookRequestModel,
     BookInspectionResponseModel,
     ChapterListResponseModel,
     ChapterSelectionRequestModel,
@@ -123,6 +129,9 @@ from .models import (
     SpeechProfileInspectRequest,
     SpeechProfileInspectResponseModel,
     SpeechProfilesResponseModel,
+    TransferArtifactResponseModel,
+    TransferProfileResponseModel,
+    TransferSourceResponseModel,
     WorkflowPlanResponseModel,
 )
 from .pronunciation_assets import PronunciationAssetStore, redact_server_path_text
@@ -139,6 +148,7 @@ from .routers.documents import create_document_router
 from .routers.profiles import create_profile_router
 from .routers.speech import create_speech_router
 from .routers.system import create_system_router
+from .transfer_store import ManagedProfile, ProfileKind, ProfileTransferStore
 
 _LOG = logging.getLogger(__name__)
 _API_VERSION = 1
@@ -179,6 +189,51 @@ class OriginPolicyMiddleware(BaseHTTPMiddleware):
         return origin.rstrip("/") == same_origin
 
 
+class ExternalRequestPolicyMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app: ASGIApp, *, allowed_hosts: Sequence[str]) -> None:
+        super().__init__(app)
+        self._allowed_hosts = frozenset(host.casefold() for host in allowed_hosts)
+
+    async def dispatch(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        client_host = request.client.host if request.client is not None else ""
+        loopback_health = request.url.path == "/api/v1/health" and _is_loopback_address(
+            client_host
+        )
+        host_header = request.headers.get("host", "")
+        if not host_header or host_header != host_header.strip():
+            return _http_error_response(400)
+        try:
+            parsed_host = urlsplit(f"//{host_header}")
+            hostname = parsed_host.hostname
+            _ = parsed_host.port
+        except ValueError:
+            return _http_error_response(400)
+        if (
+            parsed_host.username is not None
+            or parsed_host.password is not None
+            or parsed_host.path
+            or parsed_host.query
+            or parsed_host.fragment
+        ):
+            return _http_error_response(400)
+        if not loopback_health and (
+            hostname is None or hostname.casefold() not in self._allowed_hosts
+        ):
+            return _http_error_response(400)
+        if request.url.scheme != "https" and not loopback_health:
+            return _http_error_response(400)
+        return await call_next(request)
+
+
+def _is_loopback_address(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
 def _job_lifespan(
     job_manager: JobManager,
     resource_operations: ResourceOperationManager | None,
@@ -205,26 +260,59 @@ def create_app(
     max_upload_bytes: int = 2 * 1024 * 1024 * 1024,
     import_retention_days: int = 30,
     max_pronunciation_upload_bytes: int = 16 * 1024 * 1024,
+    max_profile_upload_bytes: int = 16 * 1024 * 1024,
     debug: bool = False,
     readio: readio_api.Readio | None = None,
+    mode: ServerMode = "managed-local",
+    allowed_hosts: Sequence[str] = (),
+    trusted_proxies: Sequence[str] = (),
+    allowed_roots: Sequence[Path] = (),
 ) -> FastAPI:
     if not token:
         raise ValueError("A non-empty bearer token is required.")
     if (
         max_upload_bytes <= 0
         or max_pronunciation_upload_bytes <= 0
+        or max_profile_upload_bytes <= 0
         or import_retention_days < 0
     ):
         raise ValueError("Upload size and retention settings are invalid.")
-    if any(origin == "*" for origin in allowed_origins):
+    if mode == "external":
+        (
+            allowed_origins,
+            allowed_hosts,
+            trusted_proxies,
+            allowed_roots,
+            state_dir,
+        ) = validate_external_configuration(
+            host="127.0.0.1",
+            port=8765,
+            token=token,
+            state_dir=state_dir,
+            allowed_origins=allowed_origins,
+            allowed_hosts=allowed_hosts,
+            trusted_proxies=trusted_proxies,
+            allowed_roots=allowed_roots,
+        )
+    elif mode != "managed-local":
+        raise ValueError("Unknown deployment mode.")
+    elif any(origin == "*" for origin in allowed_origins):
         raise ValueError("Wildcard origins are not supported.")
 
     state = (state_dir or Path.home() / ".local" / "state" / "ttsforge").expanduser()
     imports_dir = state / "imports"
     imports_dir.mkdir(parents=True, exist_ok=True)
-    pronunciation_assets = PronunciationAssetStore(
-        state / "pronunciation-assets", owner=token
-    )
+    profile_store = ProfileTransferStore(state / "profiles")
+    if mode == "external" or (state / "external-owner-id").exists():
+        owner = PronunciationAssetStore.persistent_owner_id(state)
+        pronunciation_assets = PronunciationAssetStore(
+            state / "pronunciation-assets", owner=owner
+        )
+        pronunciation_assets.adopt_existing_assets()
+    else:
+        pronunciation_assets = PronunciationAssetStore(
+            state / "pronunciation-assets", owner=token
+        )
     cleanup_imports(imports_dir, retention_days=import_retention_days)
     app_services = services or _application_services()
     document_readio = (
@@ -251,7 +339,13 @@ def create_app(
         if resource_service is not None
         else None
     )
-    origins = tuple(dict.fromkeys((*_TAURI_ORIGINS, *allowed_origins)))
+    origins = tuple(
+        dict.fromkeys(
+            allowed_origins
+            if mode == "external"
+            else (*_TAURI_ORIGINS, *allowed_origins)
+        )
+    )
 
     app = FastAPI(
         title="TTSForge Local API",
@@ -269,7 +363,12 @@ def create_app(
     app.state.max_upload_bytes = max_upload_bytes
     app.state.pronunciation_assets = pronunciation_assets
     app.state.max_pronunciation_upload_bytes = max_pronunciation_upload_bytes
+    app.state.max_profile_upload_bytes = max_profile_upload_bytes
     app.state.debug = debug
+    app.state.mode = mode
+    app.state.allowed_hosts = tuple(allowed_hosts)
+    app.state.trusted_proxies = tuple(trusted_proxies)
+    app.state.allowed_roots = tuple(allowed_roots)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(origins),
@@ -278,6 +377,8 @@ def create_app(
         allow_credentials=False,
     )
     app.add_middleware(OriginPolicyMiddleware, allowed_origins=origins)
+    if mode == "external":
+        app.add_middleware(ExternalRequestPolicyMiddleware, allowed_hosts=allowed_hosts)
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(
@@ -409,6 +510,20 @@ def create_app(
             },
             audiobook_capabilities=lambda: app_services.audiobook.capabilities(),
             runtime_status=runtime_status,
+            mode=mode,
+            transfer_capabilities={
+                "source_upload": True,
+                "source_download": True,
+                "profile_upload": True,
+                "profile_download": True,
+                "artifact_download": True,
+                "g2lex_download": True,
+            },
+            limits={
+                "source_upload_bytes": max_upload_bytes,
+                "profile_upload_bytes": max_profile_upload_bytes,
+                "g2lex_upload_bytes": max_pronunciation_upload_bytes,
+            },
         )
     )
     router.include_router(
@@ -442,6 +557,148 @@ def create_app(
             retention_days=import_retention_days,
         )
 
+    @router.post(
+        "/transfers/sources",
+        response_model=TransferSourceResponseModel,
+        status_code=201,
+    )
+    async def upload_transfer_source(
+        file: Annotated[UploadFile, File()],
+    ) -> dict[str, object]:
+        uploaded = await _import_source(
+            file,
+            app_services,
+            imports_dir,
+            max_upload_bytes=max_upload_bytes,
+            retention_days=import_retention_days,
+        )
+        source_id = str(uploaded["source_id"])
+        record = _source_import_record(source_id, imports_dir)
+        if record is None:
+            raise HTTPException(
+                status_code=500, detail="Uploaded source is unavailable."
+            )
+        directory, metadata = record
+        inspection = uploaded.get("inspection")
+        return _source_transfer_view(
+            directory,
+            metadata,
+            import_retention_days,
+            inspection=inspection,
+        )
+
+    @router.get(
+        "/transfers/sources/{source_id}", response_model=TransferSourceResponseModel
+    )
+    def transfer_source_status(source_id: str) -> dict[str, object]:
+        record = _source_import_record(source_id, imports_dir)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Imported source not found.")
+        directory, metadata = record
+        return _source_transfer_view(directory, metadata, import_retention_days)
+
+    @router.get(
+        "/transfers/sources/{source_id}/content",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
+    def download_transfer_source(source_id: str) -> FileResponse:
+        record = _source_import_record(source_id, imports_dir)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Imported source not found.")
+        directory, metadata = record
+        filename = str(metadata["filename"])
+        return FileResponse(
+            directory / filename,
+            filename=filename,
+            media_type=_download_media_type(filename),
+        )
+
+    @router.post(
+        "/transfers/profiles",
+        response_model=TransferProfileResponseModel,
+        status_code=201,
+    )
+    async def upload_transfer_profile(
+        kind: ProfileKind,
+        file: Annotated[UploadFile, File()],
+    ) -> dict[str, object]:
+        content = bytearray()
+        try:
+            while chunk := await file.read(1024 * 1024):
+                content.extend(chunk)
+                if len(content) > max_profile_upload_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Profile upload exceeds the size limit.",
+                    )
+
+            def inspect_profile(path: Path) -> object:
+                if kind == "voice":
+                    return document_readio.inspect_voice_profile(path)
+                return document_readio.inspect_speech_replacement_profile(path)
+
+            try:
+                profile = await run_in_threadpool(
+                    profile_store.create,
+                    file.filename,
+                    bytes(content),
+                    kind=kind,
+                    inspect=inspect_profile,
+                )
+            except Exception as error:
+                normalized = normalize_readio_error(
+                    error, category="profile upload validation failure"
+                )
+                if normalized is not None:
+                    raise normalized from error
+                if isinstance(error, (FileNotFoundError, ValueError)):
+                    raise InputValidationError(str(error)) from error
+                raise
+            return _profile_transfer_view(profile)
+        finally:
+            await file.close()
+
+    @router.get(
+        "/transfers/profiles/{profile_id}", response_model=TransferProfileResponseModel
+    )
+    def transfer_profile_status(profile_id: str) -> dict[str, object]:
+        profile = profile_store.get(profile_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Managed profile not found.")
+        return _profile_transfer_view(profile)
+
+    @router.get(
+        "/transfers/profiles/{profile_id}/content",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
+    def download_transfer_profile(profile_id: str) -> FileResponse:
+        profile = profile_store.get(profile_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Managed profile not found.")
+        return FileResponse(
+            profile.path,
+            filename=profile.filename,
+            media_type=_download_media_type(profile.filename),
+        )
+
     @router.get(
         "/sources/imports/{source_id}", response_model=SourceImportStatusResponseModel
     )
@@ -466,7 +723,13 @@ def create_app(
     @router.post("/setup/resolve", response_model=SetupResolutionResponseModel)
     def resolve_setup(body: JobSubmissionModel) -> dict[str, object]:
         request = _request_for_import(
-            application_request(body.request, assets=pronunciation_assets),
+            _audiobook_request_for_mode(
+                body.request,
+                mode=mode,
+                imports_dir=imports_dir,
+                profile_store=profile_store,
+                assets=pronunciation_assets,
+            ),
             imports_dir,
             state,
         )
@@ -475,25 +738,34 @@ def create_app(
             request, overrides, interactive=False
         )
         origins = preparation.origins
-        return {
-            "project": str(preparation.paths.root),
-            "configuration_variant": preparation.paths.variant_key,
-            "reused_setup": preparation.reused,
-            "inspection": json_value(preparation.inspection),
-            "request": _audiobook_request_view(
-                preparation.request, pronunciation_assets
-            ),
-            "origins": {
-                "explicit": sorted(origins.explicit),
-                "project": sorted(origins.project),
-                "derived": sorted(origins.derived),
+        return _external_safe_view(
+            {
+                "project": str(preparation.paths.root),
+                "configuration_variant": preparation.paths.variant_key,
+                "reused_setup": preparation.reused,
+                "inspection": json_value(preparation.inspection),
+                "request": _audiobook_request_view(
+                    preparation.request, pronunciation_assets
+                ),
+                "origins": {
+                    "explicit": sorted(origins.explicit),
+                    "project": sorted(origins.project),
+                    "derived": sorted(origins.derived),
+                },
             },
-        }
+            mode=mode,
+        )
 
     @router.post("/conversions/preflight", response_model=PreflightResponseModel)
     def conversion_preflight(body: JobSubmissionModel) -> dict[str, object]:
         request = _request_for_import(
-            application_request(body.request, assets=pronunciation_assets),
+            _audiobook_request_for_mode(
+                body.request,
+                mode=mode,
+                imports_dir=imports_dir,
+                profile_store=profile_store,
+                assets=pronunciation_assets,
+            ),
             imports_dir,
             state,
             claim=True,
@@ -502,16 +774,19 @@ def create_app(
         overrides = application_overrides(body.explicit_fields)
         prepared = app_services.conversion.prepare(request, overrides)
         setup = prepared.resolved.preparation
-        return {
-            "project": str(setup.paths.root),
-            "configuration_variant": setup.paths.variant_key,
-            "reused_setup": setup.reused,
-            "spacy_model": json_value(prepared.spacy_model),
-            "request": _audiobook_request_view(
-                prepared.resolved.request, pronunciation_assets
-            ),
-            "workflow": json_value(prepared.preflight.workflow),
-        }
+        return _external_safe_view(
+            {
+                "project": str(setup.paths.root),
+                "configuration_variant": setup.paths.variant_key,
+                "reused_setup": setup.reused,
+                "spacy_model": json_value(prepared.spacy_model),
+                "request": _audiobook_request_view(
+                    prepared.resolved.request, pronunciation_assets
+                ),
+                "workflow": json_value(prepared.preflight.workflow),
+            },
+            mode=mode,
+        )
 
     @router.get("/resources/models", response_model=list[EngineModelResponseModel])
     def engine_models(
@@ -729,7 +1004,12 @@ def create_app(
                 status_code=503, detail="Preview synthesis is unavailable."
             )
         preview_request = PreviewRequest(
-            project=request_path(body.project),
+            project=_preview_project_path(
+                body,
+                mode=mode,
+                imports_dir=imports_dir,
+                state_dir=state,
+            ),
             narration_id=body.narration_id,
             text=body.text,
             chapter=body.chapter,
@@ -942,7 +1222,13 @@ def create_app(
     @router.post("/jobs", status_code=202, response_model=JobCreateResponseModel)
     def create_job(body: JobSubmissionModel) -> dict[str, str]:
         request = _request_for_import(
-            application_request(body.request, assets=pronunciation_assets),
+            _audiobook_request_for_mode(
+                body.request,
+                mode=mode,
+                imports_dir=imports_dir,
+                profile_store=profile_store,
+                assets=pronunciation_assets,
+            ),
             imports_dir,
             state,
             claim=True,
@@ -957,7 +1243,12 @@ def create_app(
     )
     def create_document_job(body: DocumentJobSubmissionModel) -> dict[str, str]:
         request = _prepare_document_job_request(
-            body.request,
+            _document_request_for_mode(
+                body.request,
+                mode=mode,
+                imports_dir=imports_dir,
+                profile_store=profile_store,
+            ),
             document_readio,
             imports_dir=imports_dir,
             state_dir=state,
@@ -981,11 +1272,64 @@ def create_app(
             raise HTTPException(
                 status_code=404, detail="Job cursor not found."
             ) from None
-        return {"jobs": [_job_summary_view(record) for record in records]}
+        return _external_safe_view(
+            {"jobs": [_job_summary_view(record) for record in records]}, mode=mode
+        )
 
-    @router.get("/jobs/{job_id}", response_model=JobStatusResponseModel)
+    @router.get(
+        "/jobs/{job_id}",
+        response_model=JobStatusResponseModel,
+        response_model_exclude_unset=True,
+    )
     def job_status(job_id: str) -> dict[str, object]:
-        return _job_status_view(_get_job_record(jobs, job_id))
+        record = _get_job_record(jobs, job_id)
+        status = _job_status_view(record)
+        if (
+            mode == "external"
+            and record.state is JobState.COMPLETED
+            and record.output is not None
+        ):
+            status["artifact_id"] = record.id
+        return _external_safe_view(status, mode=mode)
+
+    @router.get(
+        "/artifacts/{artifact_id}",
+        response_model=TransferArtifactResponseModel,
+    )
+    def transfer_artifact_status(artifact_id: str) -> dict[str, object]:
+        job, path = _completed_job_artifact(jobs, artifact_id)
+        size = path.stat().st_size
+        filename = _safe_filename(path.name)
+        return {
+            "artifact_id": job.id,
+            "job_id": job.id,
+            "filename": filename,
+            "size": size,
+            "media_type": _download_media_type(filename),
+            "created_at": (job.finished_at or job.created_at).isoformat(),
+        }
+
+    @router.get(
+        "/artifacts/{artifact_id}/content",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
+    def download_transfer_artifact(artifact_id: str) -> FileResponse:
+        _, path = _completed_job_artifact(jobs, artifact_id)
+        filename = _safe_filename(path.name)
+        return FileResponse(
+            path,
+            filename=filename,
+            media_type=_download_media_type(filename),
+        )
 
     @router.post(
         "/jobs/{job_id}/retry",
@@ -1016,19 +1360,22 @@ def create_app(
         after: Annotated[int, Query(ge=0)] = 0,
     ) -> dict[str, object]:
         page = jobs.events(job_id, after=after)
-        return {
-            "first": page.first,
-            "next": page.next,
-            "truncated": page.truncated,
-            "events": [
-                {
-                    "seq": event.sequence,
-                    "timestamp": event.timestamp,
-                    "event": event.event,
-                }
-                for event in page.events
-            ],
-        }
+        return _external_safe_view(
+            {
+                "first": page.first,
+                "next": page.next,
+                "truncated": page.truncated,
+                "events": [
+                    {
+                        "seq": event.sequence,
+                        "timestamp": event.timestamp,
+                        "event": event.event,
+                    }
+                    for event in page.events
+                ],
+            },
+            mode=mode,
+        )
 
     @router.post("/jobs/{job_id}/cancel", response_model=JobStatusResponseModel)
     def cancel_job(job_id: str) -> dict[str, object]:
@@ -1036,7 +1383,7 @@ def create_app(
             record = jobs.cancel(job_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Job not found.") from None
-        return _job_status_view(record)
+        return _external_safe_view(_job_status_view(record), mode=mode)
 
     app.include_router(router)
     return app
@@ -1411,6 +1758,113 @@ def _source_import_record(
     return directory, metadata
 
 
+def _completed_job_artifact(
+    job_manager: JobManager, artifact_id: str
+) -> tuple[JobRecord, Path]:
+    job = _get_job_record(job_manager, artifact_id)
+    if job.state is not JobState.COMPLETED or job.output is None:
+        raise HTTPException(status_code=404, detail="Completed artifact not found.")
+    path = job.output
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(status_code=404, detail="Completed artifact not found.")
+    return job, path.resolve(strict=True)
+
+
+def _source_transfer_view(
+    directory: Path,
+    metadata: dict[str, object],
+    retention_days: int,
+    *,
+    inspection: object | None = None,
+) -> dict[str, object]:
+    source_id = str(metadata["source_id"])
+    filename = str(metadata["filename"])
+    path = directory / filename
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(status_code=404, detail="Imported source not found.")
+    size = metadata.get("size")
+    digest = metadata.get("sha256")
+    if (
+        not isinstance(size, int)
+        or isinstance(size, bool)
+        or size < 0
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+    ):
+        size, digest = _file_metadata(path)
+    safe_inspection = json_value(inspection) if inspection is not None else None
+    if isinstance(safe_inspection, dict):
+        safe_inspection = _without_transfer_paths(safe_inspection)
+    else:
+        safe_inspection = None
+    return {
+        "source_id": source_id,
+        "project_id": source_id,
+        "filename": filename,
+        "size": size,
+        "sha256": digest,
+        "temporary": not bool(metadata["claimed"]),
+        "retention_days": retention_days,
+        "claimed": bool(metadata["claimed"]),
+        "created_at": metadata["created_at"],
+        "last_used_at": metadata["last_used_at"],
+        "inspection": safe_inspection,
+    }
+
+
+def _profile_transfer_view(profile: ManagedProfile) -> dict[str, object]:
+    return {
+        "profile_id": profile.profile_id,
+        "kind": profile.kind,
+        "filename": profile.filename,
+        "size": profile.size,
+        "sha256": profile.sha256,
+        "created_at": profile.created_at,
+    }
+
+
+def _download_media_type(filename: str) -> str:
+    media_type, _ = mimetypes.guess_type(filename, strict=True)
+    return media_type or "application/octet-stream"
+
+
+def _file_metadata(path: Path) -> tuple[int, str]:
+    size = 0
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _without_transfer_paths(value: object) -> object:
+    if isinstance(value, dict):
+        path_fields = {
+            "path",
+            "source",
+            "profile",
+            "output",
+            "project",
+            "workspace",
+            "cover",
+            "directory",
+            "root",
+            "server_path",
+            "absolute_path",
+        }
+        return {
+            key: _without_transfer_paths(item)
+            for key, item in value.items()
+            if key.casefold() not in path_fields
+        }
+    if isinstance(value, list):
+        return [_without_transfer_paths(item) for item in value]
+    if isinstance(value, str):
+        return redact_server_path_text(value)
+    return value
+
+
 def _source_import_view(
     directory: Path, metadata: dict[str, object], retention_days: int
 ) -> dict[str, object]:
@@ -1430,6 +1884,10 @@ def _source_import_view(
 def _validate_document_job_paths(
     request: DocumentPreflightRequest, imports_dir: Path
 ) -> Path | None:
+    if request.source is None or request.profile is None:
+        raise InputValidationError(
+            "Document source and profile references are required."
+        )
     source = request_path(request.source)
     profile = request_path(request.profile)
     if not source.is_file() or not os.access(source, os.R_OK):
@@ -1449,6 +1907,10 @@ def _prepare_document_job_request(
     imports_dir: Path,
     state_dir: Path,
 ) -> DocumentPreflightRequest:
+    if request.source is None or request.profile is None:
+        raise InputValidationError(
+            "Document source and profile references are required."
+        )
     imported = _validate_document_job_paths(request, imports_dir)
     plan = _inspect_document_workflow(readio, request)
     if request.output is None:
@@ -1468,6 +1930,8 @@ def _prepare_document_job_request(
         if imported is not None:
             plan = _inspect_document_workflow(readio, request)
     _require_executable_document_plan(plan, request)
+    if request.source is None:
+        raise InputValidationError("Document source reference is required.")
     if imported is not None:
         _claim_source_import(request_path(request.source), imports_dir)
     return request
@@ -1492,6 +1956,10 @@ def _inspect_document_workflow(
 def _require_executable_document_plan(
     plan: readio_api.WorkflowPlan, request: DocumentPreflightRequest
 ) -> None:
+    if request.source is None or request.profile is None:
+        raise InputValidationError(
+            "Document source and profile references are required."
+        )
     if plan.output is not None:
         output = Path(plan.output).expanduser()
         protected_inputs = (request_path(request.source), request_path(request.profile))
@@ -1639,7 +2107,21 @@ def _pronunciation_stack_view(
                     source["sha256"] = asset.sha256
             sanitized_sources.append(source)
         result["sources"] = sanitized_sources
-    return _sanitize_server_path_text(result)
+    sanitized = _sanitize_server_path_text(result)
+    if not isinstance(sanitized, dict):
+        raise TypeError("Pronunciation stack projection must be a JSON object.")
+    return sanitized
+
+
+def _external_safe_view(
+    value: dict[str, object], *, mode: ServerMode
+) -> dict[str, object]:
+    if mode != "external":
+        return value
+    sanitized = _sanitize_server_path_text(value)
+    if not isinstance(sanitized, dict):
+        raise TypeError("External response projections must be JSON objects.")
+    return {str(key): item for key, item in sanitized.items()}
 
 
 def _sanitize_server_path_text(value: object) -> object:
@@ -1650,6 +2132,114 @@ def _sanitize_server_path_text(value: object) -> object:
     if isinstance(value, str):
         return redact_server_path_text(value)
     return value
+
+
+def _source_path_for_id(source_id: str, imports_dir: Path) -> Path:
+    record = _source_import_record(source_id, imports_dir)
+    if record is None:
+        raise InputValidationError("Source ID is invalid or unavailable.")
+    directory, metadata = record
+    path = directory / str(metadata["filename"])
+    if path.is_symlink() or not path.is_file():
+        raise InputValidationError("Source ID is invalid or unavailable.")
+    return path
+
+
+def _audiobook_request_for_mode(
+    model: AudiobookRequestModel,
+    *,
+    mode: ServerMode,
+    imports_dir: Path,
+    profile_store: ProfileTransferStore,
+    assets: PronunciationAssetStore,
+) -> AudiobookRequest:
+    if mode == "external":
+        if (
+            model.source is not None
+            or model.project is not None
+            or model.output is not None
+            or model.speech_profile is not None
+            or model.cover is not None
+            or model.metadata.cover is not None
+        ):
+            raise InputValidationError(
+                "External audiobook requests use source and profile IDs, not local paths."
+            )
+        if model.source_id is None:
+            raise InputValidationError(
+                "An external audiobook request requires source_id."
+            )
+        updates: dict[str, object] = {
+            "source": str(_source_path_for_id(model.source_id, imports_dir))
+        }
+        if model.speech_profile_id is not None:
+            profile = profile_store.get(model.speech_profile_id)
+            if profile is None or profile.kind != "speech":
+                raise InputValidationError(
+                    "Speech profile ID is invalid or unavailable."
+                )
+            updates["speech_profile"] = str(profile.path)
+        resolved = model.model_copy(update=updates)
+    else:
+        if model.source_id is not None or model.speech_profile_id is not None:
+            raise InputValidationError(
+                "Transfer IDs are available only in external mode."
+            )
+        resolved = model
+    return application_request(resolved, assets=assets)
+
+
+def _document_request_for_mode(
+    request: DocumentPreflightRequest,
+    *,
+    mode: ServerMode,
+    imports_dir: Path,
+    profile_store: ProfileTransferStore,
+) -> DocumentPreflightRequest:
+    if mode != "external":
+        if request.source_id is not None or request.profile_id is not None:
+            raise InputValidationError(
+                "Transfer IDs are available only in external mode."
+            )
+        return request
+    if request.bundle is not None or request.output is not None:
+        raise InputValidationError(
+            "External document requests use server-managed output locations."
+        )
+    if request.source is not None or request.profile is not None:
+        raise InputValidationError(
+            "External document requests use source_id and profile_id, not local paths."
+        )
+    if request.source_id is None or request.profile_id is None:
+        raise InputValidationError(
+            "External document requests require source_id and profile_id."
+        )
+    source = _source_path_for_id(request.source_id, imports_dir)
+    profile = profile_store.get(request.profile_id)
+    if profile is None or profile.kind != "voice":
+        raise InputValidationError("Voice profile ID is invalid or unavailable.")
+    return request.model_copy(
+        update={"source": str(source), "profile": str(profile.path)}
+    )
+
+
+def _preview_project_path(
+    request: PreviewRequestModel,
+    *,
+    mode: ServerMode,
+    imports_dir: Path,
+    state_dir: Path,
+) -> Path:
+    if mode != "external":
+        if request.project is None or request.project_id is not None:
+            raise InputValidationError("A local project path is required.")
+        return request_path(request.project)
+    if request.project is not None or request.project_id is None:
+        raise InputValidationError(
+            "External previews require a project_id, not a local path."
+        )
+    _source_path_for_id(request.project_id, imports_dir)
+    return state_dir / "projects" / request.project_id
 
 
 def _request_for_import(
@@ -1703,16 +2293,21 @@ async def _import_source(
     }
     _write_source_metadata(directory, metadata)
     size = 0
+    digest = hashlib.sha256()
     try:
         with path.open("xb") as target:
             while chunk := await upload.read(1024 * 1024):
                 size += len(chunk)
+                digest.update(chunk)
                 if size > max_upload_bytes:
                     raise HTTPException(
                         status_code=413,
                         detail="Uploaded source exceeds the size limit.",
                     )
                 target.write(chunk)
+        metadata["size"] = size
+        metadata["sha256"] = digest.hexdigest()
+        _write_source_metadata(directory, metadata)
         inspection = await run_in_threadpool(services.audiobook.inspect_book, path)
         if inspection.kind != "book":
             raise InputValidationError(

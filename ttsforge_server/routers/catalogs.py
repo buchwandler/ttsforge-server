@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from ttsforge.application import CatalogSelectionError, InputValidationError
 from ttsforge.application.serialization import json_value
 
@@ -170,6 +171,27 @@ def create_catalog_router(
             "engine": selected_engine,
             "created_at": asset.created_at,
         }
+
+    @router.get(
+        "/catalog/g2lex-files/{asset_id}/content",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
+    def download_g2lex_file(asset_id: str) -> FileResponse:
+        asset = assets.get(asset_id)
+        return FileResponse(
+            asset.path,
+            filename=asset.filename,
+            media_type="application/octet-stream",
+        )
 
     return router
 

@@ -20,8 +20,10 @@ class DocumentInspectRequest(StrictModel):
 
 
 class DocumentPreflightRequest(StrictModel):
-    source: str
-    profile: str
+    source: str | None = None
+    source_id: str | None = None
+    profile_id: str | None = None
+    profile: str | None = None
     language: str | None = None
     bundle: str | None = None
     variant: str | None = None
@@ -329,7 +331,8 @@ class AudiobookMetadataModel(StrictModel):
 
 
 class AudiobookRequestModel(StrictModel):
-    source: str
+    source: str | None = None
+    source_id: str | None = None
     project: str | None = None
     chapters: str | None = None
     output: str | None = None
@@ -344,6 +347,7 @@ class AudiobookRequestModel(StrictModel):
     speed: float | None = None
     spacy: Literal["off", "auto", "sm", "md", "lg", "trf"] | None = None
     speech_profile: str | None = None
+    speech_profile_id: str | None = None
     pause_timing: Literal["fixed", "natural", "engaging"] | None = None
     bitrate: str | int | None = None
     target_lufs: float | None = None
@@ -407,7 +411,8 @@ class NarrationRenderActionModel(StrictModel):
 
 
 class PreviewRequestModel(StrictModel):
-    project: str
+    project: str | None = None
+    project_id: str | None = None
     narration_id: str | None = None
     text: str | None = None
     chapter: int | None = Field(default=None, ge=1)
@@ -466,6 +471,22 @@ class AudiobookCapabilitiesResponseModel(StrictModel):
     persistent_workspace: bool
     available_engines: list[str]
     warnings: list[str]
+
+
+class PortableTransferCapabilitiesModel(StrictModel):
+    source_upload: bool
+    source_download: bool
+    profile_upload: bool
+    profile_download: bool
+    artifact_download: bool
+    g2lex_download: bool
+
+
+class ServerCapabilitiesResponseModel(AudiobookCapabilitiesResponseModel):
+    mode: Literal["managed-local", "external"]
+    path_reference_mode: Literal["local-paths", "ids-and-paths"]
+    transfers: PortableTransferCapabilitiesModel
+    limits: dict[str, int]
 
 
 class PythonRuntimeResponseModel(StrictModel):
@@ -552,6 +573,38 @@ class SourceImportStatusResponseModel(StrictModel):
 
 class SourceImportResponseModel(SourceImportStatusResponseModel):
     inspection: BookInspectionResponseModel
+
+
+class TransferSourceResponseModel(StrictModel):
+    source_id: str
+    project_id: str
+    filename: str
+    size: int
+    sha256: str
+    temporary: bool
+    retention_days: int
+    claimed: bool
+    created_at: str
+    last_used_at: str | None
+    inspection: dict[str, JsonValue] | None = None
+
+
+class TransferProfileResponseModel(StrictModel):
+    profile_id: str
+    kind: Literal["voice", "speech"]
+    filename: str
+    size: int
+    sha256: str
+    created_at: str
+
+
+class TransferArtifactResponseModel(StrictModel):
+    artifact_id: str
+    job_id: str
+    filename: str
+    size: int
+    media_type: str
+    created_at: str
 
 
 class DeleteSourceImportResponseModel(StrictModel):
@@ -1036,6 +1089,7 @@ class JobListResponseModel(StrictModel):
 
 
 class JobStatusResponseModel(JobSummaryResponseModel):
+    artifact_id: str | None = None
     progress: ApplicationEventResponseModel | None
     result: ConversionResultResponseModel | DocumentRenderResultResponseModel | None
     error: ApiErrorModel | None

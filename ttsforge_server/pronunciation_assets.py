@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -45,12 +46,37 @@ class PronunciationAsset:
 
 
 class PronunciationAssetStore:
-    """Store write-once G2Lex bytes without exposing server paths."""
+    """Store immutable G2Lex assets with stable server ownership."""
 
     def __init__(self, root: Path, *, owner: str) -> None:
         self.root = root.expanduser().resolve()
         self.owner = hashlib.sha256(owner.encode("utf-8")).hexdigest()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    @staticmethod
+    def persistent_owner_id(state_dir: Path) -> str:
+        return _persistent_owner_id(state_dir / "external-owner-id")
+
+    def adopt_existing_assets(self) -> None:
+        for directory in self.root.iterdir():
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            metadata_path = directory / "asset.json"
+            if metadata_path.is_symlink() or not metadata_path.is_file():
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(metadata, dict)
+                or metadata.get("asset_id") != directory.name
+                or not isinstance(metadata.get("owner"), str)
+            ):
+                continue
+            if metadata["owner"] != self.owner:
+                metadata["owner"] = self.owner
+                _write_metadata(metadata_path, metadata)
 
     def create(
         self,
@@ -112,8 +138,8 @@ class PronunciationAssetStore:
                 path=path,
                 size=len(content),
                 sha256=digest,
-                language=metadata["language"],
-                phoneme_encoding=metadata["phoneme_encoding"],
+                language=_optional_string(metadata["language"]),
+                phoneme_encoding=_optional_string(metadata["phoneme_encoding"]),
                 engine=engine,
                 created_at=created_at,
                 inspection=inspection_data,
@@ -231,6 +257,70 @@ def redact_server_path_text(value: str) -> str:
     return value
 
 
+def _persistent_owner_id(path: Path) -> str:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow and path.is_symlink():
+        raise ValueError("external owner identity must not be a symbolic link")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | no_follow)
+    except FileNotFoundError:
+        owner_id = str(uuid.uuid4())
+        try:
+            descriptor = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow,
+                0o600,
+            )
+        except FileExistsError:
+            return _read_persistent_owner(path)
+        except OSError as error:
+            raise ValueError("external owner identity is unavailable") from error
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(f"{owner_id}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return owner_id
+    except OSError as error:
+        raise ValueError("external owner identity is unavailable") from error
+
+    with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & (
+            stat.S_IWGRP | stat.S_IWOTH
+        ):
+            raise ValueError("external owner identity must be a non-writable file")
+        owner_id = handle.read().rstrip("\r\n")
+    try:
+        if str(uuid.UUID(owner_id)) != owner_id:
+            raise ValueError("external owner identity is invalid")
+    except (ValueError, AttributeError) as error:
+        raise ValueError("external owner identity is invalid") from error
+    return owner_id
+
+
+def _read_persistent_owner(path: Path) -> str:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    if not no_follow and path.is_symlink():
+        raise ValueError("external owner identity must not be a symbolic link")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | no_follow)
+    except OSError as error:
+        raise ValueError("external owner identity is unavailable") from error
+    with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & (
+            stat.S_IWGRP | stat.S_IWOTH
+        ):
+            raise ValueError("external owner identity must be a non-writable file")
+        owner_id = handle.read().rstrip("\r\n")
+    try:
+        if str(uuid.UUID(owner_id)) != owner_id:
+            raise ValueError("external owner identity is invalid")
+    except (ValueError, AttributeError) as error:
+        raise ValueError("external owner identity is invalid") from error
+    return owner_id
+
+
 def _write_immutable(path: Path, content: bytes) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as handle:
@@ -240,19 +330,22 @@ def _write_immutable(path: Path, content: bytes) -> None:
 
 
 def _write_metadata(path: Path, metadata: dict[str, Any]) -> None:
-    temporary = path.with_suffix(".json.tmp")
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump(
-            metadata,
-            handle,
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-        )
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(
+                metadata,
+                handle,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _optional_string(value: object) -> str | None:

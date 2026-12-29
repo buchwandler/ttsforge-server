@@ -76,6 +76,8 @@ def application_request(
     assets: PronunciationAssetResolver | None = None,
     allow_managed_paths: bool = False,
 ) -> AudiobookRequest:
+    if model.source is None:
+        raise InputValidationError("An audiobook source path or source_id is required.")
     engine_options, pronunciation = pronunciation_inputs(
         model.engine_options,
         model.pronunciation,
@@ -161,6 +163,10 @@ def pronunciation_selection(
 
 
 def readio_render_request(model: DocumentPreflightRequest) -> readio_api.RenderRequest:
+    if model.source is None or model.profile is None:
+        raise InputValidationError(
+            "Document source and profile references are required."
+        )
     return readio_api.RenderRequest(
         source=request_path(model.source),
         profile=request_path(model.profile),

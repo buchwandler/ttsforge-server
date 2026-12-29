@@ -53,11 +53,15 @@ def test_server_command_uses_shared_launcher_and_options(
 
     assert calls == [
         {
+            "mode": "managed-local",
             "host": "127.0.0.2",
             "port": 0,
             "token": "cli-test-token",
             "state_dir": tmp_path,
-            "allowed_origins": ["https://studio.example"],
+            "allowed_origins": ("https://studio.example",),
+            "allowed_hosts": (),
+            "trusted_proxies": (),
+            "allowed_roots": (),
             "log_level": "warning",
             "debug": True,
         }

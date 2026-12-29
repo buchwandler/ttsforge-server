@@ -11,6 +11,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, NoReturn
 
+from .config import ServerMode, validate_external_configuration
+
 
 def _is_loopback_host(host: str) -> bool:
     if host.casefold() == "localhost":
@@ -48,12 +50,40 @@ def run_server(
     ] = "info",
     debug: bool = False,
     allowed_origins: Sequence[str] = (),
+    mode: ServerMode = "managed-local",
+    allowed_hosts: Sequence[str] = (),
+    trusted_proxies: Sequence[str] = (),
+    allowed_roots: Sequence[Path] = (),
 ) -> None:
-    if not _is_loopback_host(host):
-        _startup_error(
-            ValueError("The local API can bind only to a loopback host."),
-            debug=debug,
-        )
+    if mode == "managed-local":
+        if not _is_loopback_host(host):
+            _startup_error(
+                ValueError("The local API can bind only to a loopback host."),
+                debug=debug,
+            )
+    elif mode == "external":
+        try:
+            (
+                allowed_origins,
+                allowed_hosts,
+                trusted_proxies,
+                allowed_roots,
+                state_dir,
+            ) = validate_external_configuration(
+                host=host,
+                port=port,
+                token=token,
+                state_dir=state_dir,
+                allowed_origins=allowed_origins,
+                allowed_hosts=allowed_hosts,
+                trusted_proxies=trusted_proxies,
+                allowed_roots=allowed_roots,
+            )
+        except ValueError as error:
+            _startup_error(error, debug=debug)
+    else:
+        _startup_error(ValueError("Unknown deployment mode."), debug=debug)
+
     try:
         import uvicorn
 
@@ -76,6 +106,10 @@ def run_server(
             state_dir=state_dir,
             allowed_origins=allowed_origins,
             debug=debug,
+            mode=mode,
+            allowed_hosts=allowed_hosts,
+            trusted_proxies=trusted_proxies,
+            allowed_roots=allowed_roots,
         )
         listener = _create_listener(host, port)
         ready = {
@@ -84,12 +118,21 @@ def run_server(
             "port": listener.getsockname()[1],
             "api_version": _API_VERSION,
         }
+        proxy_options = (
+            {
+                "proxy_headers": True,
+                "forwarded_allow_ips": ",".join(trusted_proxies),
+            }
+            if mode == "external"
+            else {}
+        )
         config = uvicorn.Config(
             app,
             host=host,
             port=port,
             log_level=log_level,
             access_log=False,
+            **proxy_options,
         )
 
         class ReadinessServer(uvicorn.Server):

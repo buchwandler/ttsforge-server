@@ -44,13 +44,14 @@ All `/api/v1` endpoints except `/api/v1/health` require `Authorization: Bearer <
 
 The API accepts same-origin requests, the built-in Tauri origins `tauri://localhost`, `https://tauri.localhost`, and `http://tauri.localhost`, and additional origins explicitly supplied with repeatable `--allow-origin`. Wildcard origins are rejected and credentialed CORS is disabled.
 
-The API can inspect and import local files. Keep managed-local mode on loopback and treat its bearer token as a local capability. External/container deployment requires a separate explicit mode and additional controls. Do not expose this managed-local server through a network interface or proxy it to an untrusted browser.
+External-mode configuration is implemented for staged development, but external deployment is not supported yet. It enforces explicit token-file, origin, host, proxy, state-root, and HTTPS-proxy settings. Portable ID transfers, operation-level filesystem confinement, resource and provider restrictions, and container hardening remain incomplete. Do not expose external mode to a reachable network; keep managed-local on loopback until the full release gate passes.
+
+The API can inspect and import local files. Keep managed-local mode on loopback and treat its bearer token as a local capability. Do not expose managed-local through a network interface or proxy it to an untrusted browser.
 
 ## Managed G2Lex assets
 
 All pronunciation routes require the bearer token. Upload a local dictionary with `POST /api/v1/catalog/g2lex-files?engine=ENGINE` as multipart field `file`; the default streamed size limit is 16 MiB. The server validates the bytes through Readio and stores a write-once copy under its state directory. The response exposes an opaque asset ID, sanitized filename, and SHA-256 digest, never the server path. Inspect an uploaded asset with `GET /api/v1/catalog/g2lex-files/{asset_id}/inspect?engine=ENGINE`.
-
-Profiles and jobs refer to managed assets by asset ID and expected digest. Arbitrary client-supplied server paths are rejected. Assets are token-owned and remain in the server state directory; TTSForge does not currently provide an asset-delete endpoint or automatic asset garbage collection. Keep the state directory and its backup while saved profiles or persisted jobs can reference an asset. Do not remove uploaded bytes as part of rollback or while jobs are queued or active.
+Profiles and jobs refer to managed assets by asset ID and expected digest. Arbitrary client-supplied server paths are rejected. Assets remain in the server state directory. Managed-local assets are token-owned unless the state already contains `external-owner-id`; external mode creates that persistent instance identity and adopts existing asset metadata, preserving asset access across bearer-token rotation and a later return to managed-local mode. TTSForge does not currently provide an asset-delete endpoint or automatic asset garbage collection. Keep the state directory and its backup while saved profiles or persisted jobs can reference an asset. Do not remove uploaded bytes as part of rollback or while jobs are queued or active.
 
 Named lexicons are discovered and inspected through `/api/v1/catalog/lexicons` and `/api/v1/catalog/lexicons/inspect`. The effective stack endpoint is scoped to a saved narration at `/api/v1/projects/narrations/{narration_id}/pronunciation-stack`; TTSForge delegates precedence and fallback reporting to Readio.
 

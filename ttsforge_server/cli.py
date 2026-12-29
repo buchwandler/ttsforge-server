@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
 
+from .config import resolve_server_configuration
 from .diagnostics import check_health, doctor_checks, doctor_result, health_url
 from .launcher import run_server
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="Run the TTSForge HTTP server.",
+    help="Run the TTSForge server in managed-local or external mode.",
 )
 
 
@@ -26,15 +26,52 @@ def root() -> None:
 
 @app.command()
 def start(
-    host: Annotated[str, typer.Option(help="Bind to a loopback host.")] = "127.0.0.1",
-    port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
-    token: Annotated[str | None, typer.Option(help="Bearer token.")] = None,
+    mode: Annotated[
+        Literal["managed-local", "external"] | None,
+        typer.Option("--mode", envvar="TTSFORGE_MODE", help="Deployment mode."),
+    ] = None,
+    host: Annotated[
+        str | None,
+        typer.Option(envvar="TTSFORGE_HOST", help="Bind address."),
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option(min=0, max=65535, envvar="TTSFORGE_PORT"),
+    ] = None,
+    token: Annotated[
+        str | None, typer.Option(help="Managed-local bearer token.")
+    ] = None,
+    token_file: Annotated[
+        Path | None,
+        typer.Option(envvar="TTSFORGE_TOKEN_FILE", help="External-mode secret file."),
+    ] = None,
     state_dir: Annotated[
-        Path | None, typer.Option(help="Persistent server state directory.")
+        Path | None,
+        typer.Option(
+            envvar="TTSFORGE_STATE_DIR", help="Persistent server state directory."
+        ),
     ] = None,
     allow_origin: Annotated[
         list[str] | None,
         typer.Option(help="Allow this browser origin. Repeat as needed."),
+    ] = None,
+    allowed_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-host", help="External-mode Host value. Repeat as needed."
+        ),
+    ] = None,
+    trusted_proxy: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--trusted-proxy", help="Trusted proxy IP or CIDR. Repeat as needed."
+        ),
+    ] = None,
+    allowed_root: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--allowed-root", help="External-mode filesystem root. Repeat as needed."
+        ),
     ] = None,
     log_level: Annotated[
         Literal["critical", "error", "warning", "info", "debug", "trace"],
@@ -43,18 +80,32 @@ def start(
     debug: Annotated[bool, typer.Option()] = False,
 ) -> None:
     """Start the foreground HTTP server."""
-    resolved_token = token or os.environ.get("TTSFORGE_TOKEN")
-    if not resolved_token:
-        typer.echo(
-            "A bearer token is required. Set TTSFORGE_TOKEN or pass --token.", err=True
+    try:
+        configuration = resolve_server_configuration(
+            mode=mode,
+            host=host,
+            port=port,
+            token=token,
+            token_file=token_file,
+            state_dir=state_dir,
+            allowed_origins=allow_origin,
+            allowed_hosts=allowed_host,
+            trusted_proxies=trusted_proxy,
+            allowed_roots=allowed_root,
         )
-        raise typer.Exit(2)
+    except ValueError as error:
+        typer.echo(f"Invalid server configuration: {error}", err=True)
+        raise typer.Exit(2) from error
     run_server(
-        host=host,
-        port=port,
-        token=resolved_token,
-        state_dir=state_dir,
-        allowed_origins=allow_origin or (),
+        mode=configuration.mode,
+        host=configuration.host,
+        port=configuration.port,
+        token=configuration.token,
+        state_dir=configuration.state_dir,
+        allowed_origins=configuration.allowed_origins,
+        allowed_hosts=configuration.allowed_hosts,
+        trusted_proxies=configuration.trusted_proxies,
+        allowed_roots=configuration.allowed_roots,
         log_level=log_level,
         debug=debug,
     )

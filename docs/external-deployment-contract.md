@@ -1,12 +1,12 @@
 # External deployment threat model and portable API contract
 
-**Status:** Draft for maintainer and client-owner review. No external mode or portable API behavior is implemented by this document.
+**Status:** Approved for staged implementation under plan-v2. External deployment remains blocked until portable transfers, operation-level path confinement, resource and provider restrictions, containers, client integration, and release gates are complete.
 
 ## Decision boundary
 
 This contract follows the accepted extraction plan. Managed-local remains the default and keeps its current loopback, token, path, readiness, route, state, and worker behavior. External mode is an explicit deployment mode in the same server wheel and uses the same application services and job manager. It is for one trusted operator, not tenant isolation or untrusted public access.
 
-The local TTSForge Desktop checkout exists and is a relevant consumer, but it contains pre-existing changes and was not modified for this contract. Its current API contract describes a managed-local child process, ephemeral loopback port, per-process token, and path-based project operations. The named `ttsforge_desktop_implementation.md` and `ttsforge_core_implementation.md` briefs were not found in the targeted home-directory search. Review against those owners' plans is therefore outstanding. This draft must be reconciled with the current Desktop contract before external client work.
+The local TTSForge Desktop checkout exists and is a relevant consumer, but it contains pre-existing changes and was not modified for this contract. Its current API contract describes a managed-local child process, ephemeral loopback port, per-process token, and path-based project operations. The named `ttsforge_desktop_implementation.md` and `ttsforge_core_implementation.md` briefs were not found in the targeted home-directory search. Review against those owners' plans is therefore outstanding. This contract must be reconciled with the current Desktop contract before external client work.
 
 ## Current trust boundary and behavior
 
@@ -15,7 +15,7 @@ The local TTSForge Desktop checkout exists and is a relevant consumer, but it co
 - CORS accepts same-origin requests, three existing Tauri origins, and explicit additional origins. Wildcard origins are rejected and credentialed CORS is disabled. CORS is not authentication.
 - App construction creates the state directory and SQLite database. Diagnostics must not construct the app. Existing state includes `jobs.sqlite3`, imports, pronunciation assets, projects, and outputs.
 - Source uploads are streamed in 1 MiB chunks with a 2 GiB default limit. An import receives a UUID, safe filename, SHA-256 metadata, and a 30-day default retention period while unclaimed. Claimed imports are retained. The existing status and upload response models expose a local `path`.
-- G2Lex upload has a 16 MiB default limit and returns an opaque asset ID, sanitized filename, and digest. Its immutable bytes are stored below state. The asset store currently binds metadata ownership to a hash of the bearer token. Token rotation can therefore make existing assets unavailable unless ownership is decoupled or migrated.
+- G2Lex uploads return an opaque asset ID, sanitized filename, and digest. External mode stores a persistent instance-owner identity under state and adopts existing valid asset metadata, so bearer-token rotation does not change asset ownership. The identity file is created with owner-only permissions and rejected if invalid or linked.
 - The job manager defaults to one active worker, retains at most 100 terminal jobs, and bounds event history to 1,000 records. There is no aggregate disk quota or external request-rate limit in the current API.
 
 ## Path-bearing API inventory
@@ -47,7 +47,7 @@ The external API may receive requests from a hostile network peer, a compromised
 
 1. **Explicit mode and bind safety.** Default to managed-local. External mode must be explicitly selected and must fail closed on missing or invalid required configuration. A container may bind internally to `0.0.0.0`; published ports remain loopback-only by default. A host flag alone must never enable external mode.
 2. **Credentials.** External mode requires a high-entropy operator secret supplied by a read-only secret file or Docker secret. Do not accept a raw token on the command line in external mode. Never include secret values in readiness, logs, health responses, errors, image layers, or diagnostics. Keep constant-time bearer comparison. Document rotation and preserve asset ownership across rotation.
-3. **Transport and proxy trust.** Require HTTPS for non-loopback clients through a documented TLS reverse proxy or native TLS. Trust forwarded scheme, host, and client-address headers only from configured proxy addresses. Validate `Host` against an explicit allowlist. Do not infer trust from Docker or private-network source addresses.
+3. **Transport and proxy trust.** Require HTTPS for non-loopback clients through a documented TLS reverse proxy or native TLS. Trust forwarded scheme and client-address headers only from configured proxy addresses. Validate the ordinary `Host` header against an explicit allowlist. Do not infer trust from Docker or private-network source addresses.
 4. **Origins.** Require explicit origin policy, reject wildcard origins, and do not treat CORS as authorization. The current built-in Tauri origins must not silently become external defaults.
 5. **Filesystem confinement.** Client paths are not server paths in external mode. Resolve IDs to server-managed roots. Enforce containment at the actual open, write, rename, and delete operation, not only with an earlier `resolve()` check. Reject traversal, symlink escapes, absolute path injection, unsafe archives, and race-prone path substitutions. Use non-root execution and mount only the state, project, output, cache, and temporary roots needed by the process.
 6. **Uploads and downloads.** Enforce per-file byte limits while streaming, aggregate quotas, bounded concurrent uploads/jobs, parser and archive expansion limits, timeouts, and temporary-file cleanup. Download only an authorized ID that resolves to a registered artifact. Sanitize `Content-Disposition` filenames and choose content types from validated file formats. Do not expose arbitrary path reads or directory listing.
@@ -58,7 +58,7 @@ The external API may receive requests from a hostile network peer, a compromised
 ### Known residual risks
 
 - Readio document and archive parsers and engine providers process attacker-controlled content. API limits alone do not provide a sandbox. Container privileges, CPU/memory limits, disk quotas, and worker cleanup remain required.
-- The current `PronunciationAssetStore` hashes the active bearer token into its owner field. A reviewed stable instance-owner scheme or explicit migration is needed before external token rotation can be claimed safe.
+- External mode persists an instance-owner identity in state and adopts existing valid G2Lex asset metadata, preserving asset access across bearer-token rotation. The remaining asset lifecycle concern is deletion or cleanup while jobs still reference data.
 - Current source deletion and source cleanup semantics need an active-job reference check before portable deletion is enabled.
 - Provider egress, model cache roots, archive expansion limits, aggregate quotas, and retention for artifacts are not established by the current API.
 
@@ -69,10 +69,12 @@ This is a proposal for the same v1 server and shared domain operations. It does 
 ### Modes and configuration
 
 - `managed-local` remains the default, with existing flags, environment, readiness, routes, and path semantics unchanged.
-- `external` is an explicit opt-in. It requires a secret file, explicit allowed-origin policy, configured writable roots, an external host policy, and a trusted-proxy policy when behind a proxy. Missing or invalid values prevent startup.
-- Proposed precedence for non-secret values is command-line override, environment, configuration file, then documented default. The current server has no configuration-file interface; adding one is not assumed. The implementation must settle whether first release uses CLI and environment only.
-- In external mode, a raw bearer token CLI option is rejected. A token-file path may be supplied by a non-secret option or environment variable; the file contents are never printed. The minimum byte length and file permission checks need maintainer approval.
-- CORS origins, external host allowlist, trusted proxy CIDRs, and filesystem roots must be explicit. Exact option and environment names are not yet approved.
+- `external` is an explicit opt-in. It requires a secret file, explicit allowed-origin policy, configured allowed roots, an external host allowlist, trusted-proxy CIDRs, and an absolute state directory inside an allowed root. Missing or invalid settings prevent startup.
+- Non-secret precedence is command-line override, then environment, then the documented default. There is no configuration-file interface.
+- External mode rejects a raw bearer token. `--token-file` or `TTSFORGE_TOKEN_FILE` points to a regular, non-group/world-writable file. Tokens must be 32 to 4096 non-whitespace UTF-8 bytes.
+- Implemented option and environment names are `--mode` / `TTSFORGE_MODE`, `--host` / `TTSFORGE_HOST`, `--port` / `TTSFORGE_PORT`, `--token-file` / `TTSFORGE_TOKEN_FILE`, `--state-dir` / `TTSFORGE_STATE_DIR`, repeated `--allow-origin` / comma-separated `TTSFORGE_ALLOWED_ORIGINS`, repeated `--allowed-host` / comma-separated `TTSFORGE_ALLOWED_HOSTS`, repeated `--trusted-proxy` / comma-separated `TTSFORGE_TRUSTED_PROXIES`, and repeated `--allowed-root` / path-separated `TTSFORGE_ALLOWED_ROOTS`.
+- External mode requires a fixed nonzero port. It trusts forwarded scheme and client-address headers only from configured proxy CIDRs, rejects non-HTTPS requests except loopback health probes, and does not inherit the built-in Tauri origin list.
+- These settings establish startup and transport boundaries only. They do not yet confine current path-bearing operations or make external deployment safe.
 
 ### IDs and operations
 
@@ -97,19 +99,19 @@ These names are working proposals only and should be reconciled with the Desktop
 | `GET /api/v1/transfers/profiles/{profile_id}/content` | Authenticated profile download by ID. |
 | `GET /api/v1/artifacts/{artifact_id}` | Return safe artifact metadata. |
 | `GET /api/v1/artifacts/{artifact_id}/content` | Authenticated output download by ID. |
-| `GET /api/v1/catalog/g2lex-files/{asset_id}/content` | Optional round-trip download for an already managed G2Lex asset, subject to ownership and token-rotation design. |
+| `GET /api/v1/catalog/g2lex-files/{asset_id}/content` | Optional round-trip download for an already managed G2Lex asset, subject to the stable instance-owner policy. |
 
 The transfer handlers must call the same storage and validation helpers as the existing managed-local routes. These operations must not become a parallel rendering implementation.
 
 ### Limits and errors
 
 - Preserve the current source upload limit of 2 GiB and G2Lex limit of 16 MiB unless a separately reviewed compatibility change is approved. Report effective limits through capabilities.
-- Select and test explicit limits for profile uploads, total stored bytes, per-operator disk quota, concurrent uploads/jobs, parser/archive expansion, request duration, and output retention before external mode is enabled. Current absence of those limits is a release blocker, not an implied unlimited allowance.
+- Select and test explicit limits for profile uploads, total stored bytes, per-operator disk quota, concurrent uploads/jobs, parser/archive expansion, request duration, and output retention before external deployment is enabled. Current absence of those limits is a release blocker, not an implied unlimited allowance.
 - New failures use the existing structured error envelope and stable codes for invalid references, disallowed local paths, size/quota limits, missing artifacts, and active-job conflicts. Error details never echo absolute paths or secrets.
 
 ## Contract review checklist
 
-Before implementation of external mode or transfers, obtain review on:
+Before release, confirm the following deployment and client decisions:
 
 - Mode and configuration precedence, option names, token-file handling, minimum secret policy, origin policy, host allowlist, trusted proxy CIDRs, and TLS deployment boundary.
 - Project-ID creation and mapping, profile types and validation, source lifecycle, artifact registration, delete/retention semantics, and token rotation behavior for existing assets.
@@ -118,4 +120,4 @@ Before implementation of external mode or transfers, obtain review on:
 - Provider allowlist and outbound network policy, cache roots, and whether external mode may initiate model downloads.
 - Compatibility with the current Desktop API contract and the missing core/Desktop implementation briefs, when available.
 
-No external deployment, portable transfer route, or remote bind behavior is authorized by this draft alone.
+The external-deployment contract was approved for staged implementation under plan-v2. It does not authorize public exposure or release until the path, transfer, provider, quota, container, client-integration, and acceptance gates pass.

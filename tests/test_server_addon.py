@@ -52,5 +52,5 @@ def test_start_requires_a_token_without_starting_the_server(
     result = CliRunner().invoke(cli.app, ["start"])
 
     assert result.exit_code == 2
-    assert "A bearer token is required" in result.output
+    assert "Invalid server configuration: a bearer token is required" in result.output
     assert calls == []

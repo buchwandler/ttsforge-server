@@ -7,9 +7,10 @@ from collections.abc import Callable
 from fastapi import APIRouter
 from ttsforge.application.serialization import json_value
 
+from ..config import ServerMode
 from ..models import (
-    AudiobookCapabilitiesResponseModel,
     RuntimeStatusResponseModel,
+    ServerCapabilitiesResponseModel,
     SystemResponseModel,
 )
 
@@ -22,6 +23,9 @@ def create_system_router(
     capabilities: dict[str, bool],
     audiobook_capabilities: Callable[[], object],
     runtime_status: Callable[[], dict[str, object]],
+    mode: ServerMode,
+    transfer_capabilities: dict[str, bool],
+    limits: dict[str, int],
 ) -> APIRouter:
     router = APIRouter()
 
@@ -34,12 +38,20 @@ def create_system_router(
             "capabilities": capabilities,
         }
 
-    @router.get(
-        "/system/capabilities",
-        response_model=AudiobookCapabilitiesResponseModel,
-    )
-    def system_capabilities() -> object:
-        return json_value(audiobook_capabilities())
+    @router.get("/system/capabilities", response_model=ServerCapabilitiesResponseModel)
+    def system_capabilities() -> dict[str, object]:
+        capabilities_value = json_value(audiobook_capabilities())
+        if not isinstance(capabilities_value, dict):
+            raise TypeError("Audiobook capabilities must serialize to an object.")
+        return {
+            **capabilities_value,
+            "mode": mode,
+            "path_reference_mode": (
+                "local-paths" if mode == "managed-local" else "ids-and-paths"
+            ),
+            "transfers": transfer_capabilities,
+            "limits": limits,
+        }
 
     @router.get("/system/runtime", response_model=RuntimeStatusResponseModel)
     def system_runtime() -> dict[str, object]:

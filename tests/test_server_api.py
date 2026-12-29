@@ -12,7 +12,6 @@ pytest.importorskip("httpx")
 pytest.importorskip("multipart")
 
 from fastapi.testclient import TestClient
-
 from ttsforge.application.catalog import (
     EngineChoiceView,
     EngineOptionView,
@@ -36,6 +35,7 @@ from ttsforge.application.models import (
     WorkflowPlanView,
     WorkflowStepView,
 )
+
 from ttsforge_server.app import (
     _with_job_activity,
     _write_source_metadata,
@@ -1463,6 +1463,21 @@ def test_system_capabilities_exposes_ttsforge_product_view(tmp_path: Path) -> No
         "persistent_workspace": True,
         "available_engines": ["kokoro"],
         "warnings": ["M4B unavailable"],
+        "mode": "managed-local",
+        "path_reference_mode": "local-paths",
+        "transfers": {
+            "source_upload": True,
+            "source_download": True,
+            "profile_upload": True,
+            "profile_download": True,
+            "artifact_download": True,
+            "g2lex_download": True,
+        },
+        "limits": {
+            "source_upload_bytes": 1024,
+            "profile_upload_bytes": 16 * 1024 * 1024,
+            "g2lex_upload_bytes": 16 * 1024 * 1024,
+        },
     }
 
 
