@@ -7,8 +7,10 @@ import shutil
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -516,6 +518,147 @@ def test_external_source_upload_rejects_unsafe_archive_members(tmp_path: Path) -
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "unsafe_archive_member_path"
     assert list((state / "imports").iterdir()) == []
+    client.close()
+
+
+def test_external_source_delete_serializes_with_job_registration(
+    tmp_path: Path,
+) -> None:
+    class BlockingJobManager(_JobManager):
+        def __init__(self, artifact: Path) -> None:
+            super().__init__(artifact)
+            self.submit_started = Event()
+            self.release_submit = Event()
+
+        def submit(self, request: object, _overrides: object) -> object:
+            self.submitted_audiobook = request
+            self.submit_started.set()
+            if not self.release_submit.wait(timeout=5):
+                raise TimeoutError("job submission was not released")
+            source = Path(request.source)
+            self.active_source_directories.add(source.parent)
+            return SimpleNamespace(id=self.job_id, state=JobState.QUEUED)
+
+    state = tmp_path / "state"
+    jobs = BlockingJobManager(state / "unused.m4b")
+    client = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=jobs,
+    )
+    uploaded = client.post(
+        "/api/v1/transfers/sources",
+        headers=_AUTH,
+        files={"file": ("book.epub", b"book-bytes", "application/epub+zip")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    source_id = uploaded.json()["source_id"]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        job_future = executor.submit(
+            client.post,
+            "/api/v1/jobs",
+            headers=_AUTH,
+            json={"request": {"source_id": source_id, "offline": True}},
+        )
+        assert jobs.submit_started.wait(timeout=5)
+        delete_future = executor.submit(
+            client.delete,
+            f"/api/v1/sources/imports/{source_id}",
+            headers=_AUTH,
+        )
+        try:
+            with pytest.raises(FuturesTimeoutError):
+                delete_future.result(timeout=0.1)
+        finally:
+            jobs.release_submit.set()
+        job_response = job_future.result(timeout=5)
+        delete_response = delete_future.result(timeout=5)
+
+    assert job_response.status_code == 202, job_response.text
+    assert delete_response.status_code == 409, delete_response.text
+    assert (state / "imports" / source_id / "book.epub").is_file()
+    client.close()
+
+
+def test_external_document_preflight_serializes_with_source_delete(
+    tmp_path: Path,
+) -> None:
+    class BlockingReadio(_Readio):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inspect_started = Event()
+            self.release_inspect = Event()
+
+        def inspect(self, request: object) -> object:
+            self.inspect_started.set()
+            if not self.release_inspect.wait(timeout=5):
+                raise TimeoutError("document preflight was not released")
+            return super().inspect(request)
+
+    class BlockingJobManager(_JobManager):
+        def submit_document(self, request: object) -> object:
+            self.submitted_document = request
+            self.active_source_directories.add(Path(request.source).parent)
+            return SimpleNamespace(id=self.job_id, state=JobState.QUEUED)
+
+    state = tmp_path / "state"
+    readio = BlockingReadio()
+    jobs = BlockingJobManager(state / "unused.m4b")
+    client = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=readio,
+        preview=_Preview(),
+        jobs=jobs,
+    )
+    source_upload = client.post(
+        "/api/v1/transfers/sources",
+        headers=_AUTH,
+        files={"file": ("book.epub", b"book-bytes", "application/epub+zip")},
+    )
+    profile_upload = client.post(
+        "/api/v1/transfers/profiles?kind=voice",
+        headers=_AUTH,
+        files={"file": ("voice.toml", b"profile", "text/plain")},
+    )
+    assert source_upload.status_code == 201, source_upload.text
+    assert profile_upload.status_code == 201, profile_upload.text
+    source_id = source_upload.json()["source_id"]
+    profile_id = profile_upload.json()["profile_id"]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        job_future = executor.submit(
+            client.post,
+            "/api/v1/document-jobs",
+            headers=_AUTH,
+            json={
+                "request": {
+                    "source_id": source_id,
+                    "profile_id": profile_id,
+                    "language": "en-US",
+                }
+            },
+        )
+        assert readio.inspect_started.wait(timeout=5)
+        delete_future = executor.submit(
+            client.delete,
+            f"/api/v1/sources/imports/{source_id}",
+            headers=_AUTH,
+        )
+        try:
+            with pytest.raises(FuturesTimeoutError):
+                delete_future.result(timeout=0.1)
+        finally:
+            readio.release_inspect.set()
+        job_response = job_future.result(timeout=5)
+        delete_response = delete_future.result(timeout=5)
+
+    assert job_response.status_code == 202, job_response.text
+    assert delete_response.status_code == 409, delete_response.text
+    assert (state / "imports" / source_id / "book.epub").is_file()
     client.close()
 
 

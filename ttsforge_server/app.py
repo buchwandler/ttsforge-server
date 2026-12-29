@@ -348,7 +348,7 @@ def create_app(
         imports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     else:
         imports_dir.mkdir(parents=True, exist_ok=True)
-    import_upload_lock = Lock()
+    source_import_lock = Lock()
     transfer_quota = AggregateTransferQuota(
         (state / "profiles", state / "pronunciation-assets"),
         effective_max_transfer_storage_bytes,
@@ -710,7 +710,7 @@ def create_app(
             imports_dir,
             max_upload_bytes=max_upload_bytes,
             max_storage_bytes=max_import_storage_bytes,
-            upload_lock=import_upload_lock,
+            source_import_lock=source_import_lock,
             retention_days=import_retention_days,
             validate_archives=mode == "external",
         )
@@ -729,7 +729,7 @@ def create_app(
             imports_dir,
             max_upload_bytes=max_upload_bytes,
             max_storage_bytes=max_import_storage_bytes,
-            upload_lock=import_upload_lock,
+            source_import_lock=source_import_lock,
             retention_days=import_retention_days,
             validate_archives=mode == "external",
         )
@@ -866,23 +866,31 @@ def create_app(
         "/sources/imports/{source_id}", response_model=SourceImportStatusResponseModel
     )
     def source_import_status(source_id: str) -> dict[str, object]:
-        record = _source_import_record(source_id, imports_dir)
-        if record is None:
-            raise HTTPException(status_code=404, detail="Imported source not found.")
-        directory, metadata = record
-        return _source_import_view(directory, metadata, import_retention_days)
+        with source_import_lock:
+            record = _source_import_record(source_id, imports_dir)
+            if record is None:
+                raise HTTPException(
+                    status_code=404, detail="Imported source not found."
+                )
+            directory, metadata = record
+            return _source_import_view(directory, metadata, import_retention_days)
 
     @router.delete(
         "/sources/imports/{source_id}", response_model=DeleteSourceImportResponseModel
     )
     def delete_source_import(source_id: str) -> dict[str, object]:
-        record = _source_import_record(source_id, imports_dir)
-        if record is None:
-            raise HTTPException(status_code=404, detail="Imported source not found.")
-        directory, _ = record
-        if jobs.active_source_import_in_use(directory):
-            raise OperationConflictError("Source import is in use by an active job.")
-        shutil.rmtree(directory)
+        with source_import_lock:
+            record = _source_import_record(source_id, imports_dir)
+            if record is None:
+                raise HTTPException(
+                    status_code=404, detail="Imported source not found."
+                )
+            directory, _ = record
+            if jobs.active_source_import_in_use(directory):
+                raise OperationConflictError(
+                    "Source import is in use by an active job."
+                )
+            shutil.rmtree(directory)
         return {"source_id": source_id, "deleted": True}
 
     @router.post("/setup/resolve", response_model=SetupResolutionResponseModel)
@@ -1287,14 +1295,18 @@ def create_app(
         )
         require_external_offline(mode, offline=request.offline, refresh=request.refresh)
         _, overrides = narrations.request_for_render(paths, narration_id)
-        request = _request_for_import(
-            request,
-            imports_dir,
-            state,
-            claim=True,
-            create_output_parent=True,
-        )
-        record = jobs.submit(request, overrides, narration_id=narration_id)
+        with source_import_lock:
+            request = _request_for_import(
+                request,
+                imports_dir,
+                state,
+                claim=True,
+                create_output_parent=True,
+            )
+            import_directory = _source_import_directory(request.source, imports_dir)
+            if import_directory is not None and not request.source.is_file():
+                raise InputValidationError("Imported source file is unavailable.")
+            record = jobs.submit(request, overrides, narration_id=narration_id)
         return {"id": record.id, "state": record.state.value}
 
     @router.get("/projects/variants", response_model=list[ProjectVariantResponseModel])
@@ -1399,51 +1411,60 @@ def create_app(
 
     @router.post("/jobs", status_code=202, response_model=JobCreateResponseModel)
     def create_job(body: JobSubmissionModel) -> dict[str, str]:
-        require_external_offline(
-            mode, offline=body.request.offline, refresh=body.request.refresh
-        )
-        request = _request_for_import(
-            _audiobook_request_for_mode(
-                body.request,
-                mode=mode,
-                imports_dir=imports_dir,
-                profile_store=profile_store,
-                assets=pronunciation_assets,
-                allow_server_path_references=allow_server_path_references,
-            ),
-            imports_dir,
-            state,
-            claim=True,
-            create_output_parent=True,
-        )
-        overrides = application_overrides(body.explicit_fields)
-        record = jobs.submit(request, overrides)
+        with source_import_lock:
+            require_external_offline(
+                mode, offline=body.request.offline, refresh=body.request.refresh
+            )
+            request = _request_for_import(
+                _audiobook_request_for_mode(
+                    body.request,
+                    mode=mode,
+                    imports_dir=imports_dir,
+                    profile_store=profile_store,
+                    assets=pronunciation_assets,
+                    allow_server_path_references=allow_server_path_references,
+                ),
+                imports_dir,
+                state,
+                claim=True,
+                create_output_parent=True,
+            )
+            import_directory = _source_import_directory(request.source, imports_dir)
+            if import_directory is not None and not request.source.is_file():
+                raise InputValidationError("Imported source file is unavailable.")
+            overrides = application_overrides(body.explicit_fields)
+            record = jobs.submit(request, overrides)
         return {"id": record.id, "state": record.state.value}
 
     @router.post(
         "/document-jobs", status_code=202, response_model=JobCreateResponseModel
     )
     def create_document_job(body: DocumentJobSubmissionModel) -> dict[str, str]:
-        resolved = _document_request_for_mode(
-            body.request,
-            mode=mode,
-            imports_dir=imports_dir,
-            profile_store=profile_store,
-            allow_server_path_references=allow_server_path_references,
-        )
-        context = (
-            server_managed_paths()
-            if mode == "external" and body.request.source_id is not None
-            else nullcontext()
-        )
-        with context:
-            request = _prepare_document_job_request(
-                resolved,
-                document_readio,
+        with source_import_lock:
+            resolved = _document_request_for_mode(
+                body.request,
+                mode=mode,
                 imports_dir=imports_dir,
-                state_dir=state,
+                profile_store=profile_store,
+                allow_server_path_references=allow_server_path_references,
             )
-        record = jobs.submit_document(request)
+            context = (
+                server_managed_paths()
+                if mode == "external" and body.request.source_id is not None
+                else nullcontext()
+            )
+            with context:
+                request = _prepare_document_job_request(
+                    resolved,
+                    document_readio,
+                    imports_dir=imports_dir,
+                    state_dir=state,
+                )
+            if body.request.source_id is not None and (
+                request.source is None or not Path(request.source).is_file()
+            ):
+                raise InputValidationError("Imported source file is unavailable.")
+            record = jobs.submit_document(request)
         return {"id": record.id, "state": record.state.value}
 
     @router.get("/jobs", response_model=JobListResponseModel)
@@ -1544,7 +1565,8 @@ def create_app(
             plan = _inspect_document_workflow(document_readio, existing.request)
             _require_executable_document_plan(plan, existing.request)
         try:
-            record = jobs.retry(job_id)
+            with source_import_lock:
+                record = jobs.retry(job_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Job not found.") from None
         except InputValidationError as error:
@@ -2535,10 +2557,10 @@ async def _import_source(
     max_upload_bytes: int,
     max_storage_bytes: int,
     retention_days: int,
-    upload_lock: Lock,
+    source_import_lock: Lock,
     validate_archives: bool,
 ) -> dict[str, object]:
-    await run_in_threadpool(upload_lock.acquire)
+    await run_in_threadpool(source_import_lock.acquire)
     try:
         available_bytes = max_storage_bytes - _import_storage_bytes(imports_dir)
         if available_bytes <= 0:
@@ -2555,7 +2577,7 @@ async def _import_source(
             validate_archives=validate_archives,
         )
     finally:
-        upload_lock.release()
+        source_import_lock.release()
 
 
 async def _write_source_upload(

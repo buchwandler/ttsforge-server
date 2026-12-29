@@ -1,0 +1,60 @@
+# syntax=docker/dockerfile:1.7
+FROM python:3.13-slim-bookworm@sha256:2250ab58be81eeb3fc8bf1aed26c0cf3f3067a82646d2d769e032613e7432d7f AS runtime-base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HOME=/home/ttsforge
+
+# hadolint ignore=DL3008
+RUN rm -f /etc/apt/sources.list.d/debian.sources \
+    && printf '%s\n' \
+        'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261220T000000Z bookworm main' \
+        'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261220T000000Z bookworm-security main' \
+        > /etc/apt/sources.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 ttsforge \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /home/ttsforge --create-home ttsforge \
+    && install -d -o 10001 -g 10001 -m 0750 /work /data /data/models /data/projects /data/output /data/tmp \
+    && install -d -o 10001 -g 10001 -m 0700 /data/state \
+    && ffmpeg -version >/dev/null \
+    && ffprobe -version >/dev/null
+
+FROM runtime-base AS build
+WORKDIR /src
+ARG TTSFORGE_CORE_WHEEL
+ARG TTSFORGE_SERVER_WHEEL
+COPY images/requirements-cpu.lock /tmp/requirements-cpu.lock
+COPY dist/*.whl /wheels/
+RUN python3 -m venv /opt/ttsforge/venv \
+    && /opt/ttsforge/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: -r /tmp/requirements-cpu.lock \
+    && test -n "${TTSFORGE_CORE_WHEEL}" \
+    && test -f "/wheels/${TTSFORGE_CORE_WHEEL}" \
+    && test -n "${TTSFORGE_SERVER_WHEEL}" \
+    && test -f "/wheels/${TTSFORGE_SERVER_WHEEL}" \
+    && /opt/ttsforge/venv/bin/python -m pip install --no-deps \
+        "/wheels/${TTSFORGE_CORE_WHEEL}" "/wheels/${TTSFORGE_SERVER_WHEEL}" \
+    && /opt/ttsforge/venv/bin/python -m pip check \
+    && /opt/ttsforge/venv/bin/python -m pip uninstall --yes pip
+
+FROM runtime-base AS final
+RUN python3 -m pip uninstall --yes pip
+COPY --from=build --chown=10001:10001 /opt/ttsforge/venv /opt/ttsforge/venv
+ENV PATH=/opt/ttsforge/venv/bin:${PATH} \
+    XDG_CACHE_HOME=/data/models/cache \
+    HF_HOME=/data/models/huggingface \
+    TMPDIR=/data/tmp \
+    TTSFORGE_MODE=external \
+    TTSFORGE_HOST=0.0.0.0 \
+    TTSFORGE_PORT=8765 \
+    TTSFORGE_STATE_DIR=/data/state \
+    TTSFORGE_ALLOWED_ROOTS=/data
+WORKDIR /work
+USER 10001:10001
+EXPOSE 8765/tcp
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["ttsforge-server"]
+CMD ["start"]
