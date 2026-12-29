@@ -13,6 +13,7 @@ from ttsforge.application.serialization import json_value
 from ttsforge.readio_backend import ReadioAPI as readio_api
 from ttsforge.readio_backend import normalize_readio_error
 
+from ..config import ServerMode
 from ..models import (
     DocumentVoiceProfileCreateRequest,
     SpeechReplacementProfileInspectRequest,
@@ -23,6 +24,7 @@ from ..models import (
     VoiceProfileResponseModel,
 )
 from ..pronunciation_assets import PronunciationAssetStore, redact_server_path_text
+from ..provider_policy import require_external_offline
 from ..requests import (
     readio_document_profile_request,
     readio_speech_replacement_request,
@@ -34,7 +36,10 @@ _Result = TypeVar("_Result")
 
 
 def create_profile_router(
-    readio: readio_api.Readio, assets: PronunciationAssetStore
+    readio: readio_api.Readio,
+    assets: PronunciationAssetStore,
+    *,
+    mode: ServerMode,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -55,6 +60,7 @@ def create_profile_router(
         status_code=201,
     )
     def create_voice_profile(body: VoiceProfileCreateRequest) -> object:
+        require_external_offline(mode, offline=body.offline, refresh=body.refresh)
         request = readio_voice_profile_request(body, assets=assets)
         output = request_path(body.output)
         _ensure_replace_flag(output, body.replace)
@@ -76,6 +82,7 @@ def create_profile_router(
     def create_document_voice_profile(
         body: DocumentVoiceProfileCreateRequest,
     ) -> object:
+        require_external_offline(mode, offline=body.offline, refresh=body.refresh)
         source = request_path(body.source)
         if not source.is_file() or not os.access(source, os.R_OK):
             raise InputValidationError(f"Source must be a readable file: {source}.")

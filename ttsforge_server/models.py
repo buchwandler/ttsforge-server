@@ -480,13 +480,27 @@ class PortableTransferCapabilitiesModel(StrictModel):
     profile_download: bool
     artifact_download: bool
     g2lex_download: bool
+    profile_dependencies: bool
+
+
+class TransferLimitsResponseModel(StrictModel):
+    source_upload_bytes: int = Field(ge=1)
+    source_storage_bytes: int = Field(ge=1)
+    job_queue_size: int | None = Field(default=None, ge=1)
+    transfer_storage_bytes: int | None = Field(default=None, ge=1)
+    source_archive_members: int | None = Field(default=None, ge=1)
+    source_archive_expanded_bytes: int | None = Field(default=None, ge=1)
+    source_archive_member_bytes: int | None = Field(default=None, ge=1)
+    profile_upload_bytes: int = Field(ge=1)
+    g2lex_upload_bytes: int = Field(ge=1)
+    source_retention_days: int = Field(ge=0)
 
 
 class ServerCapabilitiesResponseModel(AudiobookCapabilitiesResponseModel):
     mode: Literal["managed-local", "external"]
-    path_reference_mode: Literal["local-paths", "ids-and-paths"]
+    path_reference_mode: Literal["local-paths", "ids-only", "authorized-paths-and-ids"]
     transfers: PortableTransferCapabilitiesModel
-    limits: dict[str, int]
+    limits: TransferLimitsResponseModel
 
 
 class PythonRuntimeResponseModel(StrictModel):
@@ -603,6 +617,7 @@ class TransferArtifactResponseModel(StrictModel):
     job_id: str
     filename: str
     size: int
+    sha256: str
     media_type: str
     created_at: str
 

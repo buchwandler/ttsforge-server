@@ -9,7 +9,6 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 from fastapi.testclient import TestClient
-
 from ttsforge.application.models import (
     AudiobookMetadata,
     AudiobookRequest,
@@ -18,6 +17,7 @@ from ttsforge.application.models import (
     WorkflowPlanView,
     WorkflowStepView,
 )
+
 from ttsforge_server.app import create_app
 
 

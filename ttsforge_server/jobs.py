@@ -120,6 +120,12 @@ class _WorkerProtocolError(Exception):
     pass
 
 
+class JobQueueFullError(OperationConflictError):
+    def __init__(self) -> None:
+        super().__init__("The render job queue is full.")
+        self.code = "job_queue_full"
+
+
 class JobManager:
     """Schedule one or a small bounded number of subprocess workers."""
 
@@ -127,15 +133,18 @@ class JobManager:
         self,
         *,
         max_active_jobs: int = 1,
+        max_queued_jobs: int | None = None,
         event_history_limit: int = 1000,
         max_terminal_jobs: int = 100,
         cancel_grace_seconds: float = 2.0,
         debug: bool = False,
         worker_command: Sequence[str] | None = None,
         store: JobStore | None = None,
+        allowed_roots: Sequence[Path] = (),
     ) -> None:
         if (
-            max_active_jobs < 1
+            (max_queued_jobs is not None and max_queued_jobs < 1)
+            or max_active_jobs < 1
             or event_history_limit < 1
             or max_terminal_jobs < 1
             or cancel_grace_seconds < 0
@@ -145,10 +154,12 @@ class JobManager:
             raise ValueError("Worker command cannot be empty.")
 
         self._max_active_jobs = max_active_jobs
+        self._max_queued_jobs = max_queued_jobs
         self._event_history_limit = event_history_limit
         self._max_terminal_jobs = max_terminal_jobs
         self._cancel_grace_seconds = cancel_grace_seconds
         self._debug = debug
+        self._allowed_roots = tuple(root.resolve(strict=True) for root in allowed_roots)
         self._worker_command = tuple(
             worker_command or (sys.executable, "-m", "ttsforge_server.worker")
         )
@@ -276,6 +287,10 @@ class JobManager:
             )
         self._prune_terminal_jobs()
 
+    @property
+    def max_queued_jobs(self) -> int | None:
+        return self._max_queued_jobs
+
     def _stored_job(self, record: _MutableJobRecord) -> StoredJob:
         return StoredJob(
             id=record.id,
@@ -379,6 +394,11 @@ class JobManager:
         with self._condition:
             if self._shutdown:
                 raise RuntimeError("Job manager is shutting down.")
+            if (
+                self._max_queued_jobs is not None
+                and len(self._queue) >= self._max_queued_jobs
+            ):
+                raise JobQueueFullError()
             stored = self._store.create_job(
                 self._stored_job(record), self._stored_event(event)
             )
@@ -415,6 +435,25 @@ class JobManager:
                 }:
                     return self._snapshot(record)
         return None
+
+    def active_source_import_in_use(self, directory: Path) -> bool:
+        resolved_directory = directory.resolve(strict=False)
+        with self._condition:
+            for record in self._jobs.values():
+                if record.state in _TERMINAL_STATES:
+                    continue
+                if isinstance(record.request, AudiobookRequest):
+                    source = record.request.source
+                elif record.request.source is not None:
+                    source = Path(record.request.source).expanduser()
+                else:
+                    continue
+                try:
+                    source.resolve(strict=False).relative_to(resolved_directory)
+                except (OSError, ValueError):
+                    continue
+                return True
+        return False
 
     def retry(self, job_id: str) -> JobRecord:
         with self._condition:
@@ -579,6 +618,15 @@ class JobManager:
                 self._runner_threads.add(runner)
                 runner.start()
 
+    def _worker_environment(self) -> dict[str, str]:
+        environment = os.environ.copy()
+        environment.pop("TTSFORGE_WORKER_ALLOWED_ROOTS", None)
+        if self._allowed_roots:
+            environment["TTSFORGE_WORKER_ALLOWED_ROOTS"] = json.dumps(
+                [str(root) for root in self._allowed_roots]
+            )
+        return environment
+
     def _run_worker(self, job_id: str) -> None:
         process: subprocess.Popen[str] | None = None
         protocol_error: ErrorView | None = None
@@ -592,6 +640,7 @@ class JobManager:
 
             process = subprocess.Popen(
                 self._worker_command,
+                env=self._worker_environment(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=None,

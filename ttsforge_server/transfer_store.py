@@ -14,7 +14,19 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from ttsforge.application import InputValidationError, voice_profile_file_dependencies
+
+from .storage_quota import AggregateTransferQuota
+
 ProfileKind = Literal["voice", "speech"]
+
+
+class ProfileDependencyTransferError(InputValidationError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Voice profiles with local companion files cannot be transferred yet."
+        )
+        self.code = "profile_dependencies_not_supported"
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,11 +41,27 @@ class ManagedProfile:
 
 
 class ProfileTransferStore:
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self, root: Path, *, quota: AggregateTransferQuota | None = None
+    ) -> None:
         self.root = root.expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.quota = quota
 
     def create(
+        self,
+        filename: str | None,
+        content: bytes,
+        *,
+        kind: ProfileKind,
+        inspect: Callable[[Path], object],
+    ) -> ManagedProfile:
+        if self.quota is None:
+            return self._create(filename, content, kind=kind, inspect=inspect)
+        with self.quota.reserve(len(content)):
+            return self._create(filename, content, kind=kind, inspect=inspect)
+
+    def _create(
         self,
         filename: str | None,
         content: bytes,
@@ -49,7 +77,9 @@ class ProfileTransferStore:
         digest = hashlib.sha256(content).hexdigest()
         try:
             _write_immutable(path, content)
-            inspect(path)
+            inspection = inspect(path)
+            if kind == "voice" and voice_profile_file_dependencies(inspection):
+                raise ProfileDependencyTransferError()
             created_at = datetime.now(timezone.utc).isoformat()
             metadata = {
                 "profile_id": profile_id,

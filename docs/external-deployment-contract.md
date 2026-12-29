@@ -1,123 +1,128 @@
-# External deployment threat model and portable API contract
+# External deployment and portable API contract
 
-**Status:** Approved for staged implementation under plan-v2. External deployment remains blocked until portable transfers, operation-level path confinement, resource and provider restrictions, containers, client integration, and release gates are complete.
+**Status:** External mode is implemented as a staged, single-operator deployment mode, but is not approved for network exposure or API v1 freeze. `review-0001` remains blocked. Profile dependency transfer, race-safe write/rename/delete confinement, complete provider isolation, whole-state quotas, container validation, desktop runtime integration, and TLS-proxy verification remain release gates.
+
+This document describes the current implementation and its gaps. The generated OpenAPI 3.1 document at [`api/openapi-v1.json`](api/openapi-v1.json) is the source of truth for request and response schemas. Runtime metadata is available from `GET /openapi.json`.
 
 ## Decision boundary
 
-This contract follows the accepted extraction plan. Managed-local remains the default and keeps its current loopback, token, path, readiness, route, state, and worker behavior. External mode is an explicit deployment mode in the same server wheel and uses the same application services and job manager. It is for one trusted operator, not tenant isolation or untrusted public access.
+Managed-local remains the default. It preserves the existing loopback server and path-based workflows. External mode is explicit and uses the same application services and job manager. It is for one trusted operator, not tenant isolation or untrusted public access. A bearer token grants broad operator authority.
 
-The local TTSForge Desktop checkout exists and is a relevant consumer, but it contains pre-existing changes and was not modified for this contract. Its current API contract describes a managed-local child process, ephemeral loopback port, per-process token, and path-based project operations. The named `ttsforge_desktop_implementation.md` and `ttsforge_core_implementation.md` briefs were not found in the targeted home-directory search. Review against those owners' plans is therefore outstanding. This contract must be reconciled with the current Desktop contract before external client work.
+No hub, distributed scheduler, multi-tenancy, alternate rendering backend, or duplicate core workflow is part of this contract. Core remains transport-independent. The server owns HTTP authentication, transfer storage, path-reference policy, and orchestration.
 
-## Current trust boundary and behavior
+## Authentication and configuration
 
-- Every `/api/v1` operation except `GET /api/v1/health` requires a bearer token. Comparison uses `hmac.compare_digest`. `GET /openapi.json` is public contract metadata.
-- Managed-local binds to loopback, defaults to `127.0.0.1:8765`, accepts port `0`, and emits the existing `server.ready` JSON only after startup. The launcher rejects non-loopback hosts.
-- CORS accepts same-origin requests, three existing Tauri origins, and explicit additional origins. Wildcard origins are rejected and credentialed CORS is disabled. CORS is not authentication.
-- App construction creates the state directory and SQLite database. Diagnostics must not construct the app. Existing state includes `jobs.sqlite3`, imports, pronunciation assets, projects, and outputs.
-- Source uploads are streamed in 1 MiB chunks with a 2 GiB default limit. An import receives a UUID, safe filename, SHA-256 metadata, and a 30-day default retention period while unclaimed. Claimed imports are retained. The existing status and upload response models expose a local `path`.
-- G2Lex uploads return an opaque asset ID, sanitized filename, and digest. External mode stores a persistent instance-owner identity under state and adopts existing valid asset metadata, so bearer-token rotation does not change asset ownership. The identity file is created with owner-only permissions and rejected if invalid or linked.
-- The job manager defaults to one active worker, retains at most 100 terminal jobs, and bounds event history to 1,000 records. There is no aggregate disk quota or external request-rate limit in the current API.
+`GET /api/v1/health` and `GET /openapi.json` are public. Every other `/api/v1` operation requires `Authorization: Bearer <token>`. Bearer comparison is constant-time. External mode accepts its token only from a token file; it does not accept a raw token on the command line or through `TTSFORGE_TOKEN`.
 
-## Path-bearing API inventory
+External mode requires:
 
-The following inventory is grouped by behavior. It is not a request to expose any current host path to an external client.
+- `--mode external` or `TTSFORGE_MODE=external`.
+- `--token-file` or `TTSFORGE_TOKEN_FILE`, pointing to a regular, non-group/world-writable file. The token must contain 32 to 4096 non-whitespace UTF-8 bytes.
+- Explicit allowed origins, allowed hosts, trusted-proxy CIDRs, and allowed roots.
+- An absolute state directory inside one of the allowed roots.
+- A POSIX state directory with owner-only permissions; existing group/world-accessible state directories are rejected.
+- A fixed nonzero port. External mode rejects port `0`.
 
-| Surface | Current path-bearing behavior | External-mode rule |
+CLI and environment settings are `--host` / `TTSFORGE_HOST`, `--port` / `TTSFORGE_PORT`, `--state-dir` / `TTSFORGE_STATE_DIR`, repeated `--allow-origin` / comma-separated `TTSFORGE_ALLOWED_ORIGINS`, repeated `--allowed-host` / comma-separated `TTSFORGE_ALLOWED_HOSTS`, repeated `--trusted-proxy` / comma-separated `TTSFORGE_TRUSTED_PROXIES`, and repeated `--allowed-root` / path-separated `TTSFORGE_ALLOWED_ROOTS`. `--allow-server-path-references` / `TTSFORGE_ALLOW_SERVER_PATH_REFERENCES` is an explicit opt-in and defaults to false. It is rejected in managed-local mode.
+
+External mode validates the ordinary `Host` header and trusts forwarded scheme and client-address headers only from configured proxy CIDRs. Non-loopback traffic must arrive as HTTPS through the documented TLS boundary. CORS is not authentication. Wildcard origins are rejected, and the managed-local Tauri origin list is not inherited by external mode.
+
+Example configuration, with values chosen by the operator:
+
+```bash
+export TTSFORGE_MODE=external
+export TTSFORGE_TOKEN_FILE=/run/secrets/ttsforge-token
+export TTSFORGE_STATE_DIR=/srv/ttsforge/state
+export TTSFORGE_ALLOWED_ORIGINS=https://studio.example
+export TTSFORGE_ALLOWED_HOSTS=api.example
+export TTSFORGE_TRUSTED_PROXIES=10.10.0.2/32
+export TTSFORGE_ALLOWED_ROOTS=/srv/ttsforge
+# Only when client-supplied server paths are explicitly required:
+# export TTSFORGE_ALLOW_SERVER_PATH_REFERENCES=true
+
+ttsforge-server start --mode external --host 0.0.0.0 --port 8765
+```
+
+This configuration is not a deployment approval. Use the container and release gates below before exposing a service.
+
+## Path-reference contract
+
+`GET /api/v1/system/capabilities` reports `path_reference_mode` as:
+
+- `local-paths` in managed-local mode.
+- `ids-only` in external mode by default.
+- `authorized-paths-and-ids` in external mode only after the explicit path-reference opt-in.
+
+In `ids-only` mode, client filesystem paths are rejected. External source, voice-profile, and speech-profile workflows use `source_id`, `profile_id`, and `speech_profile_id`. Source imports also expose `project_id`, currently equal to `source_id`. Artifact IDs currently equal the producing job ID.
+
+When authorized paths are enabled, a supplied path must be absolute and resolve inside a configured root. Mixed ID and path forms are rejected for the same request. Paths are rechecked through the request-scoped policy at server path resolution, and external JSON responses and errors redact absolute paths. This is not yet a race-proof open/rename/delete confinement layer. Host filesystem mutation concurrent with a request is not covered; operation-level hardening remains a release gate. Keep the option disabled unless required by a trusted operator workflow.
+
+## Capabilities and limits
+
+`GET /api/v1/system/capabilities` adds `mode`, `path_reference_mode`, `transfers`, and `limits` to the existing audiobook capabilities. The `transfers` object reports supported operations. `profile_dependencies` is currently false. `limits.source_storage_bytes` caps aggregate source-upload payloads and is not a whole-state disk quota. `limits.transfer_storage_bytes` caps aggregate profile and pronunciation payloads. External mode also reports `source_archive_members`, `source_archive_expanded_bytes`, and `source_archive_member_bytes` for ZIP-based source protection; expanded-byte values are checked from the archive directory records. `limits.job_queue_size` reports the number of waiting jobs accepted by the configured manager.
+
+Current default limits, also returned as effective values by capabilities, are:
+
+| Limit | Default |
+| --- | ---: |
+| Source upload | 2,147,483,648 bytes (2 GiB) |
+| Stored source uploads | 8,589,934,592 bytes (8 GiB) |
+| Stored profiles and pronunciation assets | 1,073,741,824 bytes (1 GiB) |
+| ZIP source archive members | 10,000 entries |
+| ZIP source declared expanded payload | 1,073,741,824 bytes (1 GiB) |
+| ZIP source member | 268,435,456 bytes (256 MiB) |
+| Queued jobs | 100 jobs |
+| Profile upload | 16,777,216 bytes (16 MiB) |
+| G2Lex upload | 16,777,216 bytes (16 MiB) |
+| Unclaimed source retention | 30 days |
+
+Source and profile bytes are streamed or read in bounded chunks before being persisted. Source uploads are serialized within one server process and checked against the aggregate source-payload cap, including persisted imports after restart. Profile and pronunciation payloads share the aggregate `transfer_storage_bytes` cap, including persisted files after restart; reservations are synchronized within one server process. This does not cap other state, outputs, or artifacts, and it does not coordinate multiple server processes sharing a state directory. External ZIP-based sources are checked before parser use: member paths cannot traverse, symlink/encrypted/duplicate entries are rejected, and capabilities report the entry-count, declared expanded-total, and per-member byte limits. These structural checks do not bound parser CPU or time, non-ZIP parser resource use, or output/artifact storage. The queued-job limit defaults to 100 and is configurable with `--max-queued-jobs` or `TTSFORGE_MAX_QUEUED_JOBS`. The shared profile/pronunciation limit is configurable with `--max-transfer-storage-bytes` or `TTSFORGE_MAX_TRANSFER_STORAGE_BYTES`. The job manager defaults to one active worker, retains at most 100 terminal job records, and bounds per-job event history to 1,000 records.
+
+## Transfer and job routes
+
+All listed `/api/v1` routes require a bearer token. Response property names and nullability are defined in OpenAPI. Successful metadata responses are JSON. Content endpoints use authenticated `FileResponse` streaming and support byte ranges.
+
+| Method and route | Success | Current behavior |
 | --- | --- | --- |
-| Sources | `POST /sources/inspect` reads request `path`. `POST /sources/import` uploads bytes but returns a local path. `GET` and `DELETE /sources/imports/{source_id}` use IDs, while the status response includes a local path. | Accept uploaded bytes and source IDs. Reject client filesystem paths. Return path-free metadata and provide authorized content download by ID. Do not delete an import while an active or queued job references it. |
-| Documents | `/documents/inspect`, `/documents/voice-requirements`, and `/documents/preflight` accept `path`, `source`, `profile`, `bundle`, or `output` strings. | Resolve only server-managed source/profile IDs. Do not interpret client strings as server paths. Enforce upload and parser limits. |
-| Voice and speech profiles | Profile inspection, creation, inventory, and save operations accept or return profile, source, and output paths. | Use validated uploaded profile IDs or server-created profiles. Keep profile bytes inside the configured profile root and return stable IDs. |
-| Audiobook setup and jobs | Setup, preflight, job submission, narration, preview, project, metadata, chapter, QC, and library operations accept project/source/output/root paths. Job and workflow responses can include project, workspace, and output paths. | Use project, source, profile, and artifact IDs. The server chooses output locations. External response projections and errors must not contain absolute paths. |
-| Speech profile discovery | `/resources/speech-profiles` accepts a directory and returns profile paths; profile inspection accepts a path. | Reject directory scanning by client path. Expose only server-managed profile IDs and safe metadata. |
-| Pronunciation catalogs | Lexicon inspection accepts a selector; profile payloads may contain legacy G2Lex paths as well as `asset_id`. | External requests accept managed asset IDs only. Review selectors and provider behavior to prevent path and URL interpretation. |
-| Resource operations | Model operations accept `source` in addition to engine/target data. Catalog discovery can contact provider integrations. | Never fetch arbitrary client-supplied URLs or install arbitrary packages. Restrict model sources and provider egress to reviewed registries and operator-controlled configuration. |
-| Other path outputs | Runtime, profile, setup, project, preflight, job, and resource response models can include `path`, `project`, `workspace`, `output`, or nested path strings. Some error messages include paths. | Redact paths centrally and test nested response and error payloads. External responses use IDs and safe display names only. |
+| `POST /api/v1/transfers/sources` | `201` | Multipart field `file`; streams and validates a source, then returns `source_id`, `project_id`, safe filename, byte size, SHA-256, claim/retention state, timestamps, and path-free inspection when available. |
+| `GET /api/v1/transfers/sources/{source_id}` | `200` | Returns the same path-free source metadata. |
+| `GET /api/v1/transfers/sources/{source_id}/content` | `200`, `206` | Downloads the registered source by ID. |
+| `POST /api/v1/transfers/profiles?kind=voice\|speech` | `201` | Multipart field `file`; validates and stores one profile file, returning opaque `profile_id`, kind, safe filename, size, SHA-256, and creation time. Companion-file dependency transfer is not implemented. |
+| `GET /api/v1/transfers/profiles/{profile_id}` | `200` | Returns path-free profile metadata. |
+| `GET /api/v1/transfers/profiles/{profile_id}/content` | `200`, `206` | Downloads the registered profile file by ID. |
+| `POST /api/v1/jobs` | `202` | Submits an audiobook job. External ID requests use `source_id` and optional `speech_profile_id`; server paths are accepted only in the explicit authorized-path mode. |
+| `POST /api/v1/document-jobs` | `202` | Submits a document job. ID requests use both `source_id` and `profile_id`; authorized paths are available only in the explicit path mode. |
+| `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs/{job_id}/events` | `200` | Lists and polls persisted jobs and cursor-based events. |
+| `POST /api/v1/jobs/{job_id}/retry`, `POST /api/v1/jobs/{job_id}/cancel` | `202`, `200` | Preserves the existing retry and cancellation semantics. |
+| `GET /api/v1/artifacts/{artifact_id}` | `200` | Returns safe filename, size, digest, media type, creation time, and job ID for a completed job output. `artifact_id` is the job ID. |
+| `GET /api/v1/artifacts/{artifact_id}/content` | `200`, `206` | Downloads the registered completed output by ID, never by a client-supplied path. |
 
-## Threat model
+Expected error statuses include `400` invalid request/reference, `401` missing or invalid bearer token, `403` disallowed origin, `404` unavailable ID or artifact, `409` lifecycle conflict, `413` configured upload limit exceeded, and `422` application/resource validation. Request errors use the JSON envelope `{ "error": { "type", "message", "category", "code", "stage", "package", "selector", "details" } }`. Authentication, origin, not-found, upload-too-large, path-reference, profile-dependency, and external-provider failures have stable codes, including `unauthorized`, `origin_denied`, `not_found`, `upload_too_large`, `path_reference_disabled`, `path_reference_not_absolute`, `path_reference_unresolvable`, `path_reference_outside_allowed_roots`, `mixed_resource_references`, `profile_dependencies_not_supported`, `external_provider_fetch_disabled`, `external_resource_mutation_disabled`, and `external_resource_source_not_allowed`. Other HTTP failures use their documented domain code or an `http_<status>` fallback. Error text and details must not disclose secrets or absolute paths.
 
-### Protected assets
+Legacy `/sources/import` and `/sources/imports/{source_id}` routes remain for compatibility. Prefer `/transfers/sources` and its path-free status route for external clients. External JSON response projection redacts server paths from legacy responses.
 
-Bearer credentials, imported source and profile bytes, G2Lex assets, job records and events, project metadata, rendered outputs, provider caches, host filesystem contents outside configured roots, and operational availability.
+## Persistence and lifecycle
 
-### Adversaries and assumptions
+State contains `jobs.sqlite3`, source imports, profiles, pronunciation assets, projects, and outputs. Source and profile IDs persist across server restarts while their managed data remains present. Unclaimed source imports are eligible for cleanup after the configured retention period at startup. Claiming an import through preflight or job submission prevents that automatic cleanup. Explicit source deletion is rejected while a queued or nonterminal job references the import.
 
-The external API may receive requests from a hostile network peer, a compromised client, or a malicious browser page. Upload contents and request fields are untrusted. A holder of the bearer token has full single-operator authority. The design does not isolate multiple people sharing one token. Host administrators and the operator are trusted; arbitrary code execution by an installed provider is outside the API authentication boundary and requires separate packaging and sandbox review.
+Profiles have no delete endpoint or automatic garbage collection. Completed artifacts are addressed through their job record. Terminal job records are pruned oldest-first after the configured cap; the corresponding artifact ID is then unavailable even if output bytes remain on disk. Output-file cleanup and artifact retention are not yet a complete lifecycle policy. Queued jobs resume in FIFO order after restart. Jobs interrupted while preparing or running become failed with `job_interrupted_by_restart` and can be retried through the normal preflight path.
 
-### Required controls
+External mode stores a persistent instance-owner identity for managed pronunciation assets, so token rotation does not change asset ownership. This does not resolve asset cleanup while jobs or profiles reference assets.
 
-1. **Explicit mode and bind safety.** Default to managed-local. External mode must be explicitly selected and must fail closed on missing or invalid required configuration. A container may bind internally to `0.0.0.0`; published ports remain loopback-only by default. A host flag alone must never enable external mode.
-2. **Credentials.** External mode requires a high-entropy operator secret supplied by a read-only secret file or Docker secret. Do not accept a raw token on the command line in external mode. Never include secret values in readiness, logs, health responses, errors, image layers, or diagnostics. Keep constant-time bearer comparison. Document rotation and preserve asset ownership across rotation.
-3. **Transport and proxy trust.** Require HTTPS for non-loopback clients through a documented TLS reverse proxy or native TLS. Trust forwarded scheme and client-address headers only from configured proxy addresses. Validate the ordinary `Host` header against an explicit allowlist. Do not infer trust from Docker or private-network source addresses.
-4. **Origins.** Require explicit origin policy, reject wildcard origins, and do not treat CORS as authorization. The current built-in Tauri origins must not silently become external defaults.
-5. **Filesystem confinement.** Client paths are not server paths in external mode. Resolve IDs to server-managed roots. Enforce containment at the actual open, write, rename, and delete operation, not only with an earlier `resolve()` check. Reject traversal, symlink escapes, absolute path injection, unsafe archives, and race-prone path substitutions. Use non-root execution and mount only the state, project, output, cache, and temporary roots needed by the process.
-6. **Uploads and downloads.** Enforce per-file byte limits while streaming, aggregate quotas, bounded concurrent uploads/jobs, parser and archive expansion limits, timeouts, and temporary-file cleanup. Download only an authorized ID that resolves to a registered artifact. Sanitize `Content-Disposition` filenames and choose content types from validated file formats. Do not expose arbitrary path reads or directory listing.
-7. **Provider and network controls.** Do not expose shell, pip, arbitrary provider installation, arbitrary model URLs, or user-controlled fetches. Restrict provider source selection and outbound network access. Review all provider operations that can download or install resources.
-8. **State and lifecycle.** Keep one server process per SQLite state root. Persist ID mappings and job references so restart does not invalidate promised source, profile, project, or artifact IDs. Cleanup must not remove data referenced by queued or active work. Preserve existing job IDs, cursors, structured errors, and worker cancellation semantics.
-9. **Information disclosure.** Health stays minimal. External status, capabilities, metadata, and error responses must not reveal absolute paths, secret values, proxy topology, or environment contents. Test nested objects and provider error text, not only top-level fields.
+## Threat model and release blockers
 
-### Known residual risks
+The bearer-token holder is a trusted single operator. Uploads and request fields are untrusted. Readio parsers, archive readers, and engine providers process attacker-controlled content; authentication and byte limits do not sandbox them. Host administrators are trusted. Arbitrary code execution by installed providers is outside the API authentication boundary.
 
-- Readio document and archive parsers and engine providers process attacker-controlled content. API limits alone do not provide a sandbox. Container privileges, CPU/memory limits, disk quotas, and worker cleanup remain required.
-- External mode persists an instance-owner identity in state and adopts existing valid G2Lex asset metadata, preserving asset access across bearer-token rotation. The remaining asset lifecycle concern is deletion or cleanup while jobs still reference data.
-- Current source deletion and source cleanup semantics need an active-job reference check before portable deletion is enabled.
-- Provider egress, model cache roots, archive expansion limits, aggregate quotas, and retention for artifacts are not established by the current API.
+Before external exposure or API v1 freeze, all of the following must be verified:
 
-## Proposed portable API contract
+1. Complete portable voice-profile dependency transfer and the client contract. Core now discovers local reference and prepared-voice dependencies. The server rejects profiles that contain them with `profile_dependencies_not_supported` until upload, digest validation, safe storage, download/reconstruction, and client support are implemented.
+2. Request-time and worker-start checks confine path references to configured roots, including queued jobs and resolved document outputs. Race-safe confinement for writes, renames, and deletion remains unverified.
+3. External catalog searches and refreshes must stay disabled until a provider allowlist and egress policy are verified. The current external mode requires offline catalog, voice-profile creation, audiobook, and speech synthesis requests, disables install/update operations, rejects custom model sources, and disallows network-enabled NLP model selection. This does not yet sandbox installed providers or prove that every provider honors offline mode.
+4. Complete storage controls beyond the aggregate source and profile/pronunciation payload caps. Other state, output/artifact storage, temporary-file cleanup, and output/artifact retention remain unbounded or unverified. ZIP-based source archives have structural expansion limits, but parser CPU/time, non-ZIP parser resource use, request timeouts, and worker resource limits remain unverified.
+5. Verify restart persistence, source deletion races, cancellation and retry lifecycles, and profile/artifact references with the real application services.
+6. Build and run CPU and CUDA images with a working Docker daemon; run the application as non-root with minimal mounts and resource limits.
+7. Complete Desktop/Tauri client integration and reconcile the client contract. The Desktop checkout has unrelated pre-existing changes and was not modified as part of this work.
+8. Verify a real TLS reverse proxy, forwarded-header trust, allowed-host behavior, and external HTTPS behavior.
+9. Run the default fast suite (`pytest -q`) and the subprocess/runtime suite separately (`pytest -o addopts='' -m integration -q`), then run formatting, compile, contract, and release-gate checks on the final state. Do not treat historical test counts as evidence for later edits.
 
-This is a proposal for the same v1 server and shared domain operations. It does not create a second rendering backend. Exact response schemas and route names require review against the Desktop and core consumers before implementation.
-
-### Modes and configuration
-
-- `managed-local` remains the default, with existing flags, environment, readiness, routes, and path semantics unchanged.
-- `external` is an explicit opt-in. It requires a secret file, explicit allowed-origin policy, configured allowed roots, an external host allowlist, trusted-proxy CIDRs, and an absolute state directory inside an allowed root. Missing or invalid settings prevent startup.
-- Non-secret precedence is command-line override, then environment, then the documented default. There is no configuration-file interface.
-- External mode rejects a raw bearer token. `--token-file` or `TTSFORGE_TOKEN_FILE` points to a regular, non-group/world-writable file. Tokens must be 32 to 4096 non-whitespace UTF-8 bytes.
-- Implemented option and environment names are `--mode` / `TTSFORGE_MODE`, `--host` / `TTSFORGE_HOST`, `--port` / `TTSFORGE_PORT`, `--token-file` / `TTSFORGE_TOKEN_FILE`, `--state-dir` / `TTSFORGE_STATE_DIR`, repeated `--allow-origin` / comma-separated `TTSFORGE_ALLOWED_ORIGINS`, repeated `--allowed-host` / comma-separated `TTSFORGE_ALLOWED_HOSTS`, repeated `--trusted-proxy` / comma-separated `TTSFORGE_TRUSTED_PROXIES`, and repeated `--allowed-root` / path-separated `TTSFORGE_ALLOWED_ROOTS`.
-- External mode requires a fixed nonzero port. It trusts forwarded scheme and client-address headers only from configured proxy CIDRs, rejects non-HTTPS requests except loopback health probes, and does not inherit the built-in Tauri origin list.
-- These settings establish startup and transport boundaries only. They do not yet confine current path-bearing operations or make external deployment safe.
-
-### IDs and operations
-
-- Use opaque, stable server-generated IDs for sources, profiles, projects, G2Lex assets, jobs, and downloadable artifacts. IDs are references, not authorization. Every operation still requires the bearer token.
-- Reuse the current source upload and G2Lex storage implementations where safe. Add path-free transfer metadata and authenticated content-download operations. Add profile upload and profile ID resolution for document, speech, and voice profiles. Do not expose the physical storage root.
-- Existing managed-local path requests and responses remain unchanged. In external mode, existing path-bearing operations reject host paths and use explicit ID references in additive request fields. The server generates output paths. Path-bearing response fields require an external-safe projection with IDs and no absolute paths; the exact v1 schema treatment must be reviewed before implementation.
-- Add an artifact registry or equivalent persistent mapping from opaque artifact IDs to files produced by jobs. Successful job responses expose artifact IDs; content retrieval is an authenticated stream with safe filename and content type. Do not authorize a download from a client-supplied path. Previews may remain streamed responses if they do not persist an artifact.
-- Keep existing job polling, event cursor, cancellation, and retry semantics. A source or profile cannot be deleted while referenced by queued or active jobs. Artifact and profile retention/deletion semantics need an explicit policy.
-- `/api/v1/system/capabilities` should add mode, path-reference behavior, transfer capabilities, and effective limits. It must not report host roots. Managed-local capability values remain backward compatible.
-
-### Candidate transfer operations
-
-These names are working proposals only and should be reconciled with the Desktop client before implementation:
-
-| Operation | Purpose |
-| --- | --- |
-| `POST /api/v1/transfers/sources` | Stream a source upload and return stable source ID, safe filename, size, digest, and retention state without a host path. |
-| `GET /api/v1/transfers/sources/{source_id}` | Return safe source metadata by ID. |
-| `GET /api/v1/transfers/sources/{source_id}/content` | Authenticated source download by ID. |
-| `POST /api/v1/transfers/profiles` | Upload and validate a voice or speech profile into managed storage, returning a stable profile ID. |
-| `GET /api/v1/transfers/profiles/{profile_id}` | Return safe profile metadata. |
-| `GET /api/v1/transfers/profiles/{profile_id}/content` | Authenticated profile download by ID. |
-| `GET /api/v1/artifacts/{artifact_id}` | Return safe artifact metadata. |
-| `GET /api/v1/artifacts/{artifact_id}/content` | Authenticated output download by ID. |
-| `GET /api/v1/catalog/g2lex-files/{asset_id}/content` | Optional round-trip download for an already managed G2Lex asset, subject to the stable instance-owner policy. |
-
-The transfer handlers must call the same storage and validation helpers as the existing managed-local routes. These operations must not become a parallel rendering implementation.
-
-### Limits and errors
-
-- Preserve the current source upload limit of 2 GiB and G2Lex limit of 16 MiB unless a separately reviewed compatibility change is approved. Report effective limits through capabilities.
-- Select and test explicit limits for profile uploads, total stored bytes, per-operator disk quota, concurrent uploads/jobs, parser/archive expansion, request duration, and output retention before external deployment is enabled. Current absence of those limits is a release blocker, not an implied unlimited allowance.
-- New failures use the existing structured error envelope and stable codes for invalid references, disallowed local paths, size/quota limits, missing artifacts, and active-job conflicts. Error details never echo absolute paths or secrets.
-
-## Contract review checklist
-
-Before release, confirm the following deployment and client decisions:
-
-- Mode and configuration precedence, option names, token-file handling, minimum secret policy, origin policy, host allowlist, trusted proxy CIDRs, and TLS deployment boundary.
-- Project-ID creation and mapping, profile types and validation, source lifecycle, artifact registration, delete/retention semantics, and token rotation behavior for existing assets.
-- Additive request and response schema changes, including how path fields are represented in external mode while preserving managed-local behavior.
-- Profile, upload, aggregate disk, archive expansion, concurrency, timeout, and artifact retention defaults.
-- Provider allowlist and outbound network policy, cache roots, and whether external mode may initiate model downloads.
-- Compatibility with the current Desktop API contract and the missing core/Desktop implementation briefs, when available.
-
-The external-deployment contract was approved for staged implementation under plan-v2. It does not authorize public exposure or release until the path, transfer, provider, quota, container, client-integration, and acceptance gates pass.
+Docker daemon access, GPU validation, real TLS-proxy integration, and a real Desktop runtime remain unavailable or unverified. Keep external exposure and API freeze blocked until evidence exists for every mandatory gate. No publication, push, merge, or license change is authorized by this contract.

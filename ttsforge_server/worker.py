@@ -8,8 +8,9 @@ import os
 import signal
 import sys
 import traceback
-from collections.abc import Callable
-from contextlib import redirect_stdout
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext, redirect_stdout
+from pathlib import Path
 from typing import Protocol, TextIO
 
 from ttsforge.application import (
@@ -26,6 +27,7 @@ from ttsforge.readio_backend import ReadioAPI as readio_api
 from ttsforge.readio_backend import normalize_readio_error
 
 from .models import DocumentPreflightRequest, JobSubmissionModel
+from .path_policy import confined_path_references, request_path
 from .requests import (
     application_overrides,
     application_request,
@@ -62,6 +64,10 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, cancel_worker)
     signal.signal(signal.SIGINT, cancel_worker)
+    raw_roots = os.environ.get("TTSFORGE_WORKER_ALLOWED_ROOTS")
+    allowed_roots = (
+        tuple(Path(value) for value in json.loads(raw_roots)) if raw_roots else ()
+    )
     stdout_fd = sys.stdout.fileno()
     protocol_fd = os.dup(stdout_fd)
     os.dup2(sys.stderr.fileno(), stdout_fd)
@@ -71,6 +77,7 @@ def main() -> int:
             protocol,
             sys.stderr,
             cancellation=cancellation,
+            allowed_roots=allowed_roots,
         )
 
 
@@ -81,6 +88,7 @@ def run_worker(
     *,
     service_factory: Callable[[], WorkerServices] | None = None,
     cancellation: readio_api.CancellationToken | None = None,
+    allowed_roots: Sequence[Path] = (),
 ) -> int:
     debug = False
     job_kind = "audiobook"
@@ -97,8 +105,11 @@ def run_worker(
         if kind_value not in {"audiobook", "document"}:
             raise InputValidationError("Worker job kind is unsupported.")
         job_kind = kind_value
+        path_scope = (
+            confined_path_references(allowed_roots) if allowed_roots else nullcontext()
+        )
         _emit(protocol_stream, {"type": "job.state", "state": "preparing"})
-        with redirect_stdout(diagnostics_stream):
+        with path_scope, redirect_stdout(diagnostics_stream):
             services = (service_factory or _application_services)()
             if job_kind == "document":
                 _run_document_job(
@@ -114,6 +125,14 @@ def run_worker(
                 )
                 overrides = application_overrides(submission.explicit_fields)
                 prepared = services.conversion.prepare(request, overrides)
+                for path in (
+                    prepared.preparation.paths.root,
+                    prepared.resolved.request.source,
+                    prepared.resolved.request.project,
+                    prepared.resolved.request.output,
+                ):
+                    if path is not None:
+                        request_path(path)
                 _emit(
                     protocol_stream,
                     {
@@ -168,6 +187,10 @@ def _run_document_job(
     readio = getattr(services, "readio", None) or readio_api.Readio()
     try:
         plan = readio.inspect(request)
+        if plan.workspace is not None:
+            request_path(plan.workspace)
+        if plan.output is not None:
+            request_path(plan.output)
         _emit(
             protocol_stream,
             {

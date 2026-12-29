@@ -4,6 +4,7 @@ import io
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ pytest.importorskip("pydantic")
 from ttsforge.application import AudiobookRequest, InputOverrides, InputValidationError
 from ttsforge.application.events import ApplicationEvent
 from ttsforge.application.models import ConversionResultView, ProjectPaths
+
 from ttsforge_server.models import AudiobookRequestModel, DocumentPreflightRequest
 from ttsforge_server.worker import run_worker
 
@@ -110,6 +112,32 @@ def test_worker_converts_request_and_keeps_stdout_protocol_only() -> None:
     assert "diagnostic" not in protocol.getvalue()
 
 
+def test_external_worker_rejects_archive_traversal_before_prepare(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "book.epub"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("../escape.txt", b"unsafe")
+    payload = json.loads(_payload())
+    payload["request"]["source"] = str(source)
+    coordinator = FakeCoordinator()
+    protocol = io.StringIO()
+    diagnostics = io.StringIO()
+
+    result_code = run_worker(
+        json.dumps(payload),
+        protocol,
+        diagnostics,
+        service_factory=lambda: SimpleNamespace(conversion=coordinator),
+        allowed_roots=(tmp_path,),
+    )
+    messages = [json.loads(line) for line in protocol.getvalue().splitlines()]
+
+    assert result_code == 1
+    assert coordinator.request is None
+    assert messages[-1]["error"]["code"] == "unsafe_archive_member_path"
+
+
 def test_worker_emits_structured_application_failures_without_tracebacks() -> None:
     class FailingCoordinator:
         def prepare(self, request, overrides):
@@ -156,6 +184,7 @@ def test_worker_debug_traceback_stays_on_diagnostics_stream() -> None:
     assert "private worker detail" in diagnostics.getvalue()
 
 
+@pytest.mark.integration
 def test_worker_process_reserves_stdout_for_protocol() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "ttsforge_server.worker"],
@@ -270,6 +299,53 @@ def test_worker_dispatches_document_render_and_normalizes_progress_result(
     assert readio.request.variant == "cast-a"
     assert readio.request.format == "mp3"
     assert "Conversion" not in diagnostics.getvalue()
+
+
+def test_document_worker_rechecks_generated_output_against_allowed_roots(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    outside_output = tmp_path / "outside.mp3"
+
+    class EscapedOutputReadio(FakeDocumentReadio):
+        def __init__(self) -> None:
+            super().__init__()
+            self.render_called = False
+
+        def inspect(self, request: readio_api.RenderRequest) -> object:
+            self.request = request
+            return SimpleNamespace(workspace=request.bundle, output=outside_output)
+
+        def render(
+            self,
+            request: readio_api.RenderRequest,
+            *,
+            on_progress,
+            cancellation: readio_api.CancellationToken,
+        ) -> readio_api.RenderResult:
+            self.render_called = True
+            return super().render(
+                request, on_progress=on_progress, cancellation=cancellation
+            )
+
+    readio = EscapedOutputReadio()
+    protocol = io.StringIO()
+    result_code = run_worker(
+        _document_payload(
+            root / "document.ssmd", root / "voice.toml", root / "inside.mp3"
+        ),
+        protocol,
+        io.StringIO(),
+        service_factory=lambda: SimpleNamespace(readio=readio),
+        allowed_roots=(root,),
+    )
+    messages = [json.loads(line) for line in protocol.getvalue().splitlines()]
+
+    assert result_code == 1
+    assert messages[-1]["error"]["code"] == "path_reference_outside_allowed_roots"
+    assert readio.request is not None
+    assert readio.render_called is False
 
 
 def test_worker_propagates_cooperative_document_cancellation(tmp_path: Path) -> None:

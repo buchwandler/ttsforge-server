@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import shutil
 import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from ttsforge.application import AudiobookApplicationService
 from ttsforge.application.models import (
     AudiobookCapabilitiesView,
     AudiobookRequest,
@@ -66,6 +71,18 @@ class _Audiobook:
         )
 
 
+class _ApplicationBackend:
+    def inspect_source(self, path: Path) -> BookInspectionView:
+        return BookInspectionView(
+            source=path,
+            kind="book",
+            title="Portable book",
+            author="Application service author",
+            language="en-US",
+            chapters=(BookChapterView(1, "Chapter one"),),
+        )
+
+
 class _Readio:
     def __init__(self) -> None:
         self.workflow_requests: list[object] = []
@@ -108,6 +125,8 @@ class _Preview:
 class _JobManager:
     def __init__(self, artifact: Path) -> None:
         self.submitted_document = None
+        self.submitted_audiobook = None
+        self.active_source_directories: set[Path] = set()
         self.job_id = "portable-artifact-id"
         self.record = SimpleNamespace(
             id=self.job_id,
@@ -117,9 +136,16 @@ class _JobManager:
             finished_at=datetime.now(timezone.utc),
         )
 
+    def submit(self, request: object, _overrides: object) -> object:
+        self.submitted_audiobook = request
+        return SimpleNamespace(id=self.job_id, state=JobState.QUEUED)
+
     def submit_document(self, request: object) -> object:
         self.submitted_document = request
         return SimpleNamespace(id=self.job_id, state=JobState.QUEUED)
+
+    def active_source_import_in_use(self, directory: Path) -> bool:
+        return directory in self.active_source_directories
 
     def get(self, job_id: str) -> object:
         if job_id != self.job_id:
@@ -137,6 +163,12 @@ def _external_client(
     readio: _Readio,
     preview: _Preview,
     jobs: _JobManager,
+    catalog: object | None = None,
+    resources: object | None = None,
+    allow_server_path_references: bool = False,
+    max_upload_bytes: int = 2 * 1024 * 1024 * 1024,
+    max_import_storage_bytes: int = 8 * 1024 * 1024 * 1024,
+    max_transfer_storage_bytes: int = 1024 * 1024 * 1024,
 ) -> TestClient:
     root = state.parent.resolve()
     app = create_app(
@@ -144,8 +176,9 @@ def _external_client(
         state_dir=state,
         services=SimpleNamespace(
             audiobook=audiobook,
-            catalog=None,
+            catalog=catalog,
             conversion=None,
+            resources=resources,
             preview=preview,
             readio=readio,
         ),
@@ -155,10 +188,369 @@ def _external_client(
         trusted_proxies=("127.0.0.1/32",),
         allowed_origins=("https://studio.example",),
         allowed_roots=(root,),
+        allow_server_path_references=allow_server_path_references,
+        max_upload_bytes=max_upload_bytes,
+        max_import_storage_bytes=max_import_storage_bytes,
+        max_transfer_storage_bytes=max_transfer_storage_bytes,
     )
     return TestClient(app, base_url="https://api.example")
 
 
+def test_external_path_references_are_opt_in_and_confined(tmp_path: Path) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    state = root / "state"
+    inside = root / "book.epub"
+    inside.write_bytes(b"book")
+    outside = tmp_path / "outside.epub"
+    outside.write_bytes(b"outside")
+    escape = root / "escape.epub"
+    escape.symlink_to(outside)
+
+    def client_for(*, allow_paths: bool) -> TestClient:
+        return _external_client(
+            state,
+            audiobook=_Audiobook(),
+            readio=_Readio(),
+            preview=_Preview(),
+            jobs=_JobManager(state / "unused.m4b"),
+            allow_server_path_references=allow_paths,
+        )
+
+    disabled = client_for(allow_paths=False)
+    denied = disabled.post(
+        "/api/v1/sources/inspect", headers=_AUTH, json={"path": str(inside)}
+    )
+    capabilities = disabled.get("/api/v1/system/capabilities", headers=_AUTH)
+    assert denied.status_code == 400
+    assert capabilities.json()["path_reference_mode"] == "ids-only"
+
+    enabled = client_for(allow_paths=True)
+    capabilities = enabled.get("/api/v1/system/capabilities", headers=_AUTH)
+    accepted = enabled.post(
+        "/api/v1/sources/inspect", headers=_AUTH, json={"path": str(inside)}
+    )
+    outside_denied = enabled.post(
+        "/api/v1/sources/inspect", headers=_AUTH, json={"path": str(outside)}
+    )
+    symlink_denied = enabled.post(
+        "/api/v1/sources/inspect", headers=_AUTH, json={"path": str(escape)}
+    )
+    assert capabilities.json()["path_reference_mode"] == "authorized-paths-and-ids"
+    assert accepted.status_code == 200
+    assert str(root) not in accepted.text
+    assert outside_denied.status_code == 400
+    assert symlink_denied.status_code == 400
+    assert (
+        outside_denied.json()["error"]["code"] == "path_reference_outside_allowed_roots"
+    )
+    profile = root / "voice.toml"
+    profile.write_text("voice = 'fixture'", encoding="utf-8")
+    document_request = {
+        "request": {
+            "source": str(inside),
+            "profile": str(profile),
+            "output": str(root / "document.m4b"),
+        }
+    }
+    denied_document_job = disabled.post(
+        "/api/v1/document-jobs", headers=_AUTH, json=document_request
+    )
+    assert denied_document_job.status_code == 400
+    assert denied_document_job.json()["error"]["code"] == "path_reference_disabled"
+    disabled.close()
+
+    jobs = _JobManager(root / "unused.m4b")
+    allowed_documents = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=jobs,
+        allow_server_path_references=True,
+    )
+    allowed_document_job = allowed_documents.post(
+        "/api/v1/document-jobs", headers=_AUTH, json=document_request
+    )
+    assert allowed_document_job.status_code == 202, allowed_document_job.text
+    outside_output_request = {
+        "request": {
+            **document_request["request"],
+            "output": str(tmp_path / "outside.m4b"),
+        }
+    }
+    outside_output_job = allowed_documents.post(
+        "/api/v1/document-jobs", headers=_AUTH, json=outside_output_request
+    )
+    assert outside_output_job.status_code == 400
+    assert (
+        outside_output_job.json()["error"]["code"]
+        == "path_reference_outside_allowed_roots"
+    )
+    allowed_documents.close()
+    enabled.close()
+
+
+def test_external_provider_and_model_mutations_fail_closed(tmp_path: Path) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    state = root / "state"
+    client = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=_JobManager(state / "unused.m4b"),
+        catalog=object(),
+        resources=object(),
+    )
+
+    catalog = client.get("/api/v1/catalog/targets?engine=kokoro", headers=_AUTH)
+    assert catalog.status_code == 422
+    assert catalog.json()["error"]["code"] == "external_provider_fetch_disabled"
+
+    job = client.post(
+        "/api/v1/jobs",
+        headers=_AUTH,
+        json={"request": {"source_id": "unused", "offline": False}},
+    )
+    assert job.status_code == 422
+    assert job.json()["error"]["code"] == "external_provider_fetch_disabled"
+
+    speech = client.post(
+        "/api/v1/speech/synthesize", headers=_AUTH, json={"text": "hello"}
+    )
+    assert speech.status_code == 422
+    assert speech.json()["error"]["code"] == "external_provider_fetch_disabled"
+
+    voice_profile = client.post(
+        "/api/v1/profiles/voice",
+        headers=_AUTH,
+        json={
+            "engine": "kokoro",
+            "target": "en-us",
+            "language": "en-US",
+            "output": str(root / "voice.toml"),
+        },
+    )
+    assert voice_profile.status_code == 422
+    assert voice_profile.json()["error"]["code"] == "external_provider_fetch_disabled"
+
+    install = client.post(
+        "/api/v1/resources/model-operations",
+        headers=_AUTH,
+        json={"action": "install", "engine": "kokoro", "target": "v1.0"},
+    )
+    assert install.status_code == 422
+    assert install.json()["error"]["code"] == "external_resource_mutation_disabled"
+
+    custom_source = client.post(
+        "/api/v1/resources/model-operations",
+        headers=_AUTH,
+        json={
+            "action": "verify",
+            "engine": "kokoro",
+            "target": "v1.0",
+            "source": "https://example.invalid/model.zip",
+        },
+    )
+    assert custom_source.status_code == 422
+    assert (
+        custom_source.json()["error"]["code"] == "external_resource_source_not_allowed"
+    )
+    client.close()
+
+
+@pytest.mark.integration
+def test_external_source_storage_quota_and_concurrent_uploads_are_bounded(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    state = root / "state"
+    client = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=_JobManager(state / "unused.m4b"),
+        max_upload_bytes=8,
+        max_import_storage_bytes=4,
+    )
+
+    capabilities = client.get("/api/v1/system/capabilities", headers=_AUTH)
+
+    def upload(filename: str):
+        return client.post(
+            "/api/v1/transfers/sources",
+            headers=_AUTH,
+            files={"file": (filename, b"book", "application/epub+zip")},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(upload, ("book.epub", "second.epub")))
+
+    assert capabilities.json()["limits"]["source_storage_bytes"] == 4
+    assert capabilities.json()["limits"]["transfer_storage_bytes"] == 1024 * 1024 * 1024
+    assert capabilities.json()["limits"]["source_archive_members"] == 10_000
+    assert (
+        capabilities.json()["limits"]["source_archive_expanded_bytes"]
+        == 1024 * 1024 * 1024
+    )
+    assert (
+        capabilities.json()["limits"]["source_archive_member_bytes"]
+        == 256 * 1024 * 1024
+    )
+    assert sorted(response.status_code for response in responses) == [201, 413]
+    rejected = next(response for response in responses if response.status_code == 413)
+    assert rejected.json()["error"]["code"] == "upload_too_large"
+    assert len(list((state / "imports").iterdir())) == 1
+    client.close()
+
+    restarted = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=_JobManager(state / "unused.m4b"),
+        max_upload_bytes=8,
+        max_import_storage_bytes=4,
+    )
+    rejected_after_restart = restarted.post(
+        "/api/v1/transfers/sources",
+        headers=_AUTH,
+        files={"file": ("restart.epub", b"more", "application/epub+zip")},
+    )
+    assert rejected_after_restart.status_code == 413
+    assert len(list((state / "imports").iterdir())) == 1
+    restarted.close()
+
+
+def test_external_voice_profile_local_dependency_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    state = root / "state"
+    reference = tmp_path / "client-reference.wav"
+
+    class DependencyReadio(_Readio):
+        def inspect_voice_profile(self, path: Path) -> object:
+            assert path.is_file()
+            return SimpleNamespace(
+                roles=(
+                    SimpleNamespace(
+                        role="narrator",
+                        options={},
+                        binding_details={
+                            "options": {
+                                "voice_source": {
+                                    "kind": "reference",
+                                    "value": str(reference),
+                                    "sha256": "a" * 64,
+                                }
+                            }
+                        },
+                    ),
+                )
+            )
+
+    client = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=DependencyReadio(),
+        preview=_Preview(),
+        jobs=_JobManager(state / "unused.m4b"),
+    )
+    response = client.post(
+        "/api/v1/transfers/profiles?kind=voice",
+        headers=_AUTH,
+        files={"file": ("voice.toml", b"profile", "text/plain")},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "profile_dependencies_not_supported"
+    assert list((state / "profiles").iterdir()) == []
+    client.close()
+
+
+def test_external_profile_upload_obeys_aggregate_transfer_quota(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    client = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=_JobManager(state / "unused.m4b"),
+        max_transfer_storage_bytes=3,
+    )
+
+    response = client.post(
+        "/api/v1/transfers/profiles?kind=speech",
+        headers=_AUTH,
+        files={"file": ("speech.toml", b"four", "text/plain")},
+    )
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "transfer_storage_quota_exceeded"
+    assert list((state / "profiles").iterdir()) == []
+    client.close()
+
+
+def test_external_source_upload_rejects_unsafe_archive_members(tmp_path: Path) -> None:
+    archive_data = io.BytesIO()
+    with zipfile.ZipFile(archive_data, "w") as archive:
+        archive.writestr("../escape.txt", b"unsafe")
+    state = tmp_path / "state"
+    client = _external_client(
+        state,
+        audiobook=_Audiobook(),
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=_JobManager(state / "unused.m4b"),
+    )
+
+    response = client.post(
+        "/api/v1/transfers/sources",
+        headers=_AUTH,
+        files={"file": ("book.epub", archive_data.getvalue(), "application/epub+zip")},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unsafe_archive_member_path"
+    assert list((state / "imports").iterdir()) == []
+    client.close()
+
+
+def test_external_source_id_setup_uses_real_application_service(tmp_path: Path) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    state = root / "state"
+    service = AudiobookApplicationService(_ApplicationBackend())
+    client = _external_client(
+        state,
+        audiobook=service,
+        readio=_Readio(),
+        preview=_Preview(),
+        jobs=_JobManager(state / "unused.m4b"),
+    )
+
+    uploaded = client.post(
+        "/api/v1/transfers/sources",
+        headers=_AUTH,
+        files={"file": ("book.epub", b"book-bytes", "application/epub+zip")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    source_id = uploaded.json()["source_id"]
+    resolved = client.post(
+        "/api/v1/setup/resolve",
+        headers=_AUTH,
+        json={"request": {"source_id": source_id, "offline": True}},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["request"]["title"] == "Portable book"
+    assert str(root) not in resolved.text
+    client.close()
+
+
+@pytest.mark.integration
 def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_downloads(
     tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
@@ -169,6 +561,7 @@ def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_
     ):
         pytest.skip("a separate server filesystem is unavailable")
     state = server_mount / f"ttsforge-transfer-{uuid.uuid4().hex}"
+    state.mkdir(mode=0o700)
     request.addfinalizer(lambda: shutil.rmtree(state, ignore_errors=True))
     source_payload = b"book-bytes"
     source_file = tmp_path / "book.epub"
@@ -179,7 +572,7 @@ def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_
     audiobook = _Audiobook()
     readio = _Readio()
     preview = _Preview()
-    artifact = state / "outputs" / "strange\nname.m4b"
+    artifact = state / "outputs" / "strange\nname-章.m4b"
     artifact.parent.mkdir(parents=True)
     artifact.write_bytes(b"0123456789")
     jobs = _JobManager(artifact)
@@ -209,6 +602,10 @@ def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_
     assert stored_source.stat().st_dev != source_file.stat().st_dev
     assert "path" not in source
     assert "source" not in source["inspection"]
+    legacy_status = client.get(f"/api/v1/sources/imports/{source_id}", headers=_AUTH)
+    assert legacy_status.status_code == 200
+    assert legacy_status.json()["path"] == "[server path omitted]"
+    assert str(state) not in legacy_status.text
     assert str(state) not in source_upload.text
 
     with profile_file.open("rb") as handle:
@@ -225,16 +622,54 @@ def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_
     assert stored_profile.stat().st_dev != profile_file.stat().st_dev
     assert str(state) not in profile_upload.text
 
+    speech_profile_payload = b"speech = 'test'"
+    speech_profile_file = tmp_path / "speech.toml"
+    speech_profile_file.write_bytes(speech_profile_payload)
+    with speech_profile_file.open("rb") as handle:
+        speech_upload = client.post(
+            "/api/v1/transfers/profiles?kind=speech",
+            headers=_AUTH,
+            files={"file": ("speech.toml", handle, "text/plain")},
+        )
+    assert speech_upload.status_code == 201, speech_upload.text
+    speech_profile = speech_upload.json()
+
     setup = client.post(
         "/api/v1/setup/resolve",
         headers=_AUTH,
-        json={"request": {"source_id": source_id}},
+        json={
+            "request": {
+                "source_id": source_id,
+                "speech_profile_id": speech_profile["profile_id"],
+                "offline": True,
+            }
+        },
     )
     assert setup.status_code == 200, setup.text
     assert str(state) not in setup.text
     assert audiobook.prepared_request is not None
     assert (
         audiobook.prepared_request.source == state / "imports" / source_id / "book.epub"
+    )
+    assert audiobook.prepared_request.speech_profile == (
+        state / "profiles" / speech_profile["profile_id"] / "speech.toml"
+    )
+
+    audiobook_job = client.post(
+        "/api/v1/jobs",
+        headers=_AUTH,
+        json={
+            "request": {
+                "source_id": source_id,
+                "speech_profile_id": speech_profile["profile_id"],
+                "offline": True,
+            }
+        },
+    )
+    assert audiobook_job.status_code == 202, audiobook_job.text
+    assert jobs.submitted_audiobook is not None
+    assert jobs.submitted_audiobook.speech_profile == (
+        state / "profiles" / speech_profile["profile_id"] / "speech.toml"
     )
 
     document = client.post(
@@ -269,12 +704,33 @@ def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_
     assert source_content.content == b"ook-"
     assert source_content.headers["content-range"].startswith("bytes 1-4/")
 
+    source_full = client.get(
+        f"/api/v1/transfers/sources/{source_id}/content", headers=_AUTH
+    )
+    assert source_full.status_code == 200
+    assert source_full.content == source_payload
+    assert hashlib.sha256(source_full.content).hexdigest() == source["sha256"]
+
     profile_content = client.get(
         f"/api/v1/transfers/profiles/{profile['profile_id']}/content",
         headers={**_AUTH, "Range": "bytes=0-4"},
     )
     assert profile_content.status_code == 206
     assert profile_content.content == b"voice"
+
+    profile_full = client.get(
+        f"/api/v1/transfers/profiles/{profile['profile_id']}/content", headers=_AUTH
+    )
+    assert profile_full.status_code == 200
+    assert profile_full.content == profile_payload
+    assert hashlib.sha256(profile_full.content).hexdigest() == profile["sha256"]
+    speech_full = client.get(
+        f"/api/v1/transfers/profiles/{speech_profile['profile_id']}/content",
+        headers=_AUTH,
+    )
+    assert speech_full.status_code == 200
+    assert speech_full.content == speech_profile_payload
+    assert hashlib.sha256(speech_full.content).hexdigest() == speech_profile["sha256"]
 
     preview_response = client.post(
         "/api/v1/previews",
@@ -289,7 +745,10 @@ def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_
     artifact_metadata = client.get(f"/api/v1/artifacts/{jobs.job_id}", headers=_AUTH)
     assert artifact_metadata.status_code == 200
     assert artifact_metadata.json()["artifact_id"] == jobs.job_id
-    assert artifact_metadata.json()["filename"] == "strange_name.m4b"
+    assert artifact_metadata.json()["filename"] == "strange_name-章.m4b"
+    assert (
+        artifact_metadata.json()["sha256"] == hashlib.sha256(b"0123456789").hexdigest()
+    )
     assert str(state) not in artifact_metadata.text
     artifact_content = client.get(
         f"/api/v1/artifacts/{jobs.job_id}/content",
@@ -297,13 +756,29 @@ def test_external_transfer_ids_persist_and_drive_document_audiobook_preview_and_
     )
     assert artifact_content.status_code == 206
     assert artifact_content.content == b"345"
+    artifact_full = client.get(
+        f"/api/v1/artifacts/{jobs.job_id}/content", headers=_AUTH
+    )
+    assert artifact_full.status_code == 200
+    assert artifact_full.content == b"0123456789"
+    assert (
+        artifact_metadata.json()["media_type"] == artifact_full.headers["content-type"]
+    )
+    assert "filename*=utf-8''" in artifact_full.headers["content-disposition"]
+    assert "%E7%AB%A0" in artifact_full.headers["content-disposition"]
     assert client.get(f"/api/v1/artifacts/{jobs.job_id}/content").status_code == 401
+
+    jobs.active_source_directories.add(stored_source.parent)
+    source_delete = client.delete(f"/api/v1/sources/imports/{source_id}", headers=_AUTH)
+    assert source_delete.status_code == 409
+    jobs.active_source_directories.clear()
 
     capabilities = client.get("/api/v1/system/capabilities", headers=_AUTH)
     assert capabilities.status_code == 200
     assert capabilities.json()["mode"] == "external"
     assert capabilities.json()["transfers"]["source_upload"] is True
     assert capabilities.json()["transfers"]["artifact_download"] is True
+    assert capabilities.json()["transfers"]["profile_dependencies"] is False
     assert str(state) not in capabilities.text
 
     client.close()

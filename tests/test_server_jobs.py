@@ -7,16 +7,18 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from ttsforge.application.errors import InputValidationError
 from ttsforge.application.models import (
     AudiobookRequest,
     ConversionResultView,
     InputOverrides,
 )
+
 from ttsforge_server.job_store import SqliteJobStore
 from ttsforge_server.jobs import JobManager, JobState
 from ttsforge_server.models import DocumentPreflightRequest
+
+pytestmark = pytest.mark.integration
 
 _SUCCESS_WORKER = r"""
 import json

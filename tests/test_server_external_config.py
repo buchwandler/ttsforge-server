@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import socket
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +48,10 @@ def test_configuration_defaults_to_managed_local_and_accepts_cli_precedence(
         8765,
         "local-token",
     )
+    assert local.allow_server_path_references is False
 
+    assert local.max_queued_jobs is None
+    assert local.max_transfer_storage_bytes is None
     environment = _external_environment(tmp_path)
     resolved = resolve_server_configuration(
         mode="external",
@@ -62,6 +67,70 @@ def test_configuration_defaults_to_managed_local_and_accepts_cli_precedence(
     assert resolved.trusted_proxies == ("127.0.0.1/32",)
     assert resolved.allowed_roots == (tmp_path / "allowed",)
     assert resolved.state_dir == tmp_path / "allowed" / "state"
+
+    assert resolved.max_import_storage_bytes == 8 * 1024 * 1024 * 1024
+    assert resolved.max_queued_jobs == 100
+    assert resolved.max_transfer_storage_bytes == 1024 * 1024 * 1024
+    opted_in = resolve_server_configuration(
+        environ={
+            **environment,
+            "TTSFORGE_ALLOW_SERVER_PATH_REFERENCES": "true",
+        }
+    )
+    assert opted_in.allow_server_path_references is True
+
+
+def test_import_storage_limit_uses_environment_and_rejects_invalid_values(
+    tmp_path: Path,
+) -> None:
+    environment = _external_environment(tmp_path)
+    configured = resolve_server_configuration(
+        environ={
+            **environment,
+            "TTSFORGE_MAX_IMPORT_STORAGE_BYTES": "17",
+            "TTSFORGE_MAX_QUEUED_JOBS": "23",
+            "TTSFORGE_MAX_TRANSFER_STORAGE_BYTES": "29",
+        }
+    )
+    assert configured.max_queued_jobs == 23
+    assert configured.max_transfer_storage_bytes == 29
+    assert configured.max_import_storage_bytes == 17
+
+    with pytest.raises(ValueError, match="must be an integer"):
+        resolve_server_configuration(
+            environ={
+                **environment,
+                "TTSFORGE_MAX_IMPORT_STORAGE_BYTES": "unlimited",
+            }
+        )
+    with pytest.raises(ValueError, match="must be positive"):
+        resolve_server_configuration(
+            environ={
+                **environment,
+                "TTSFORGE_MAX_IMPORT_STORAGE_BYTES": "0",
+            }
+        )
+
+    with pytest.raises(ValueError, match="must be an integer"):
+        resolve_server_configuration(
+            environ={**environment, "TTSFORGE_MAX_QUEUED_JOBS": "unlimited"}
+        )
+    with pytest.raises(ValueError, match="maximum queued jobs must be positive"):
+        resolve_server_configuration(
+            environ={**environment, "TTSFORGE_MAX_QUEUED_JOBS": "0"}
+        )
+
+    with pytest.raises(ValueError, match="must be an integer"):
+        resolve_server_configuration(
+            environ={
+                **environment,
+                "TTSFORGE_MAX_TRANSFER_STORAGE_BYTES": "unlimited",
+            }
+        )
+    with pytest.raises(ValueError, match="maximum transfer storage must be positive"):
+        resolve_server_configuration(
+            environ={**environment, "TTSFORGE_MAX_TRANSFER_STORAGE_BYTES": "0"}
+        )
 
 
 @pytest.mark.parametrize(
@@ -92,6 +161,7 @@ def test_external_configuration_rejects_unsafe_values(tmp_path: Path) -> None:
         {"TTSFORGE_ALLOWED_HOSTS": "*"},
         {"TTSFORGE_TRUSTED_PROXIES": "*"},
         {"TTSFORGE_STATE_DIR": str(tmp_path / "outside" / "state")},
+        {"TTSFORGE_ALLOW_SERVER_PATH_REFERENCES": "sometimes"},
     )
     for overrides in cases:
         with pytest.raises(ValueError):
@@ -163,12 +233,19 @@ def test_external_cli_passes_resolved_settings_and_redacts_raw_tokens(
             "127.0.0.1",
             "--allowed-root",
             str(root),
+            "--allow-server-path-references",
+            "--max-import-storage-bytes",
+            "17",
         ],
     )
     assert result.exit_code == 0, result.output
     assert calls[0]["mode"] == "external"
     assert calls[0]["token"] == _TOKEN
     assert calls[0]["trusted_proxies"] == ("127.0.0.1/32",)
+    assert calls[0]["allow_server_path_references"] is True
+    assert calls[0]["max_import_storage_bytes"] == 17
+    assert calls[0]["max_queued_jobs"] == 100
+    assert calls[0]["max_transfer_storage_bytes"] == 1024 * 1024 * 1024
 
     secret = "do-not-print-this-external-secret-value"
     rejected = runner.invoke(
@@ -193,6 +270,9 @@ def test_external_app_rejects_insecure_schemes_hosts_and_unlisted_origins(
         trusted_proxies=("127.0.0.1/32",),
         allowed_roots=(root,),
     )
+
+    if os.name == "posix":
+        assert stat.S_IMODE((root / "state").stat().st_mode) == 0o700
 
     with TestClient(app, base_url="https://api.example") as client:
         assert client.get("/api/v1/health").status_code == 200
@@ -225,6 +305,27 @@ def test_external_app_rejects_insecure_schemes_hosts_and_unlisted_origins(
         )
 
         assert client.get("http://api.example/api/v1/health").status_code == 400
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory modes are required")
+def test_external_app_rejects_shared_state_directory(tmp_path: Path) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    state = root / "state"
+    state.mkdir(mode=0o755)
+    state.chmod(0o755)
+
+    with pytest.raises(ValueError, match="owner-only permissions"):
+        server_app.create_app(
+            token=_TOKEN,
+            state_dir=state,
+            services=SimpleNamespace(audiobook=None, catalog=None, conversion=None),
+            mode="external",
+            allowed_origins=("https://studio.example",),
+            allowed_hosts=("api.example",),
+            trusted_proxies=("127.0.0.1/32",),
+            allowed_roots=(root,),
+        )
 
 
 def test_external_proxy_trust_is_narrow_and_readiness_omits_token(

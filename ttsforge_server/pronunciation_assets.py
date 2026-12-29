@@ -17,6 +17,8 @@ from typing import Any
 from ttsforge.application.errors import InputValidationError
 from ttsforge.application.serialization import JsonValue, json_value
 
+from .storage_quota import AggregateTransferQuota
+
 
 @dataclass(frozen=True, slots=True)
 class PronunciationAsset:
@@ -48,10 +50,17 @@ class PronunciationAsset:
 class PronunciationAssetStore:
     """Store immutable G2Lex assets with stable server ownership."""
 
-    def __init__(self, root: Path, *, owner: str) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        owner: str,
+        quota: AggregateTransferQuota | None = None,
+    ) -> None:
         self.root = root.expanduser().resolve()
         self.owner = hashlib.sha256(owner.encode("utf-8")).hexdigest()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.quota = quota
 
     @staticmethod
     def persistent_owner_id(state_dir: Path) -> str:
@@ -79,6 +88,19 @@ class PronunciationAssetStore:
                 _write_metadata(metadata_path, metadata)
 
     def create(
+        self,
+        filename: str | None,
+        content: bytes,
+        *,
+        engine: str,
+        inspect: Callable[[Path], object],
+    ) -> PronunciationAsset:
+        if self.quota is None:
+            return self._create(filename, content, engine=engine, inspect=inspect)
+        with self.quota.reserve(len(content)):
+            return self._create(filename, content, engine=engine, inspect=inspect)
+
+    def _create(
         self,
         filename: str | None,
         content: bytes,

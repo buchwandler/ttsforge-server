@@ -1472,11 +1472,19 @@ def test_system_capabilities_exposes_ttsforge_product_view(tmp_path: Path) -> No
             "profile_download": True,
             "artifact_download": True,
             "g2lex_download": True,
+            "profile_dependencies": False,
         },
         "limits": {
             "source_upload_bytes": 1024,
+            "source_storage_bytes": 8 * 1024 * 1024 * 1024,
+            "job_queue_size": None,
+            "transfer_storage_bytes": None,
+            "source_archive_members": None,
+            "source_archive_expanded_bytes": None,
+            "source_archive_member_bytes": None,
             "profile_upload_bytes": 16 * 1024 * 1024,
             "g2lex_upload_bytes": 16 * 1024 * 1024,
+            "source_retention_days": 30,
         },
     }
 

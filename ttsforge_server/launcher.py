@@ -11,7 +11,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, NoReturn
 
-from .config import ServerMode, validate_external_configuration
+from .config import (
+    DEFAULT_MAX_IMPORT_STORAGE_BYTES,
+    ServerMode,
+    validate_external_configuration,
+)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -54,6 +58,10 @@ def run_server(
     allowed_hosts: Sequence[str] = (),
     trusted_proxies: Sequence[str] = (),
     allowed_roots: Sequence[Path] = (),
+    allow_server_path_references: bool = False,
+    max_import_storage_bytes: int = DEFAULT_MAX_IMPORT_STORAGE_BYTES,
+    max_queued_jobs: int | None = None,
+    max_transfer_storage_bytes: int | None = None,
 ) -> None:
     if mode == "managed-local":
         if not _is_loopback_host(host):
@@ -110,6 +118,10 @@ def run_server(
             allowed_hosts=allowed_hosts,
             trusted_proxies=trusted_proxies,
             allowed_roots=allowed_roots,
+            allow_server_path_references=allow_server_path_references,
+            max_import_storage_bytes=max_import_storage_bytes,
+            max_queued_jobs=max_queued_jobs,
+            max_transfer_storage_bytes=max_transfer_storage_bytes,
         )
         listener = _create_listener(host, port)
         ready = {

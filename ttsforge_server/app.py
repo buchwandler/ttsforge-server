@@ -13,13 +13,15 @@ import os
 import platform
 import re
 import shutil
+import stat
 import sys
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Annotated
 from urllib.parse import urlsplit
 
@@ -77,10 +79,22 @@ from ttsforge.application.speech_profiles import (
 from ttsforge.readio_backend import ReadioAPI as readio_api
 from ttsforge.readio_backend import normalize_readio_error
 
+from .archive_policy import (
+    MAX_ARCHIVE_EXPANDED_BYTES,
+    MAX_ARCHIVE_MEMBER_BYTES,
+    MAX_ARCHIVE_MEMBERS,
+    validate_source_archive,
+)
 from .auth import require_bearer_token
-from .config import ServerMode, validate_external_configuration
+from .config import (
+    DEFAULT_MAX_IMPORT_STORAGE_BYTES,
+    DEFAULT_MAX_QUEUED_JOBS,
+    DEFAULT_MAX_TRANSFER_STORAGE_BYTES,
+    ServerMode,
+    validate_external_configuration,
+)
 from .job_store import SqliteJobStore
-from .jobs import JobManager, JobRecord, JobState
+from .jobs import JobManager, JobQueueFullError, JobRecord, JobState
 from .models import (
     ApiErrorResponseModel,
     AudiobookMetadataViewResponseModel,
@@ -130,11 +144,21 @@ from .models import (
     SpeechProfileInspectResponseModel,
     SpeechProfilesResponseModel,
     TransferArtifactResponseModel,
+    TransferLimitsResponseModel,
     TransferProfileResponseModel,
     TransferSourceResponseModel,
     WorkflowPlanResponseModel,
 )
+from .path_policy import (
+    PathReferenceError,
+    PathReferenceMiddleware,
+    server_managed_paths,
+)
 from .pronunciation_assets import PronunciationAssetStore, redact_server_path_text
+from .provider_policy import (
+    require_external_offline,
+    require_external_resource_operation,
+)
 from .requests import (
     application_overrides,
     application_request,
@@ -148,6 +172,7 @@ from .routers.documents import create_document_router
 from .routers.profiles import create_profile_router
 from .routers.speech import create_speech_router
 from .routers.system import create_system_router
+from .storage_quota import AggregateTransferQuota, TransferStorageLimitError
 from .transfer_store import ManagedProfile, ProfileKind, ProfileTransferStore
 
 _LOG = logging.getLogger(__name__)
@@ -258,6 +283,9 @@ def create_app(
     job_manager: JobManager | None = None,
     allowed_origins: Sequence[str] = (),
     max_upload_bytes: int = 2 * 1024 * 1024 * 1024,
+    max_import_storage_bytes: int = DEFAULT_MAX_IMPORT_STORAGE_BYTES,
+    max_queued_jobs: int | None = None,
+    max_transfer_storage_bytes: int | None = None,
     import_retention_days: int = 30,
     max_pronunciation_upload_bytes: int = 16 * 1024 * 1024,
     max_profile_upload_bytes: int = 16 * 1024 * 1024,
@@ -267,16 +295,20 @@ def create_app(
     allowed_hosts: Sequence[str] = (),
     trusted_proxies: Sequence[str] = (),
     allowed_roots: Sequence[Path] = (),
+    allow_server_path_references: bool = False,
 ) -> FastAPI:
     if not token:
         raise ValueError("A non-empty bearer token is required.")
     if (
         max_upload_bytes <= 0
+        or max_import_storage_bytes <= 0
+        or (max_queued_jobs is not None and max_queued_jobs <= 0)
+        or (max_transfer_storage_bytes is not None and max_transfer_storage_bytes <= 0)
         or max_pronunciation_upload_bytes <= 0
         or max_profile_upload_bytes <= 0
         or import_retention_days < 0
     ):
-        raise ValueError("Upload size and retention settings are invalid.")
+        raise ValueError("Resource limit settings are invalid.")
     if mode == "external":
         (
             allowed_origins,
@@ -299,19 +331,38 @@ def create_app(
     elif any(origin == "*" for origin in allowed_origins):
         raise ValueError("Wildcard origins are not supported.")
 
+    effective_max_transfer_storage_bytes = max_transfer_storage_bytes
+    if mode == "external" and effective_max_transfer_storage_bytes is None:
+        effective_max_transfer_storage_bytes = DEFAULT_MAX_TRANSFER_STORAGE_BYTES
     state = (state_dir or Path.home() / ".local" / "state" / "ttsforge").expanduser()
+    if mode == "external":
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "posix" and stat.S_IMODE(state.stat().st_mode) & 0o077:
+            raise ValueError(
+                "External state directory must have owner-only permissions."
+            )
+    else:
+        state.mkdir(parents=True, exist_ok=True)
     imports_dir = state / "imports"
-    imports_dir.mkdir(parents=True, exist_ok=True)
-    profile_store = ProfileTransferStore(state / "profiles")
+    if mode == "external":
+        imports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    else:
+        imports_dir.mkdir(parents=True, exist_ok=True)
+    import_upload_lock = Lock()
+    transfer_quota = AggregateTransferQuota(
+        (state / "profiles", state / "pronunciation-assets"),
+        effective_max_transfer_storage_bytes,
+    )
+    profile_store = ProfileTransferStore(state / "profiles", quota=transfer_quota)
     if mode == "external" or (state / "external-owner-id").exists():
         owner = PronunciationAssetStore.persistent_owner_id(state)
         pronunciation_assets = PronunciationAssetStore(
-            state / "pronunciation-assets", owner=owner
+            state / "pronunciation-assets", owner=owner, quota=transfer_quota
         )
         pronunciation_assets.adopt_existing_assets()
     else:
         pronunciation_assets = PronunciationAssetStore(
-            state / "pronunciation-assets", owner=token
+            state / "pronunciation-assets", owner=token, quota=transfer_quota
         )
     cleanup_imports(imports_dir, retention_days=import_retention_days)
     app_services = services or _application_services()
@@ -328,10 +379,20 @@ def create_app(
     qc_service = QcApplicationService(app_services.audiobook, narrations)
     library_service = LibraryApplicationService(app_services.audiobook, narrations)
     preview_service = getattr(app_services, "preview", None)
+    effective_max_queued_jobs = max_queued_jobs
+    if job_manager is not None:
+        effective_max_queued_jobs = getattr(job_manager, "max_queued_jobs", None)
+    elif mode == "external" and effective_max_queued_jobs is None:
+        effective_max_queued_jobs = DEFAULT_MAX_QUEUED_JOBS
     jobs = (
         job_manager
         if job_manager is not None
-        else JobManager(debug=debug, store=SqliteJobStore(state / "jobs.sqlite3"))
+        else JobManager(
+            debug=debug,
+            max_queued_jobs=effective_max_queued_jobs,
+            store=SqliteJobStore(state / "jobs.sqlite3"),
+            allowed_roots=allowed_roots if mode == "external" else (),
+        )
     )
     resource_service = getattr(app_services, "resources", None)
     resource_operations = (
@@ -361,14 +422,72 @@ def create_app(
     app.state.job_manager = jobs
     app.state.resource_operations = resource_operations
     app.state.max_upload_bytes = max_upload_bytes
+    app.state.max_import_storage_bytes = max_import_storage_bytes
     app.state.pronunciation_assets = pronunciation_assets
     app.state.max_pronunciation_upload_bytes = max_pronunciation_upload_bytes
     app.state.max_profile_upload_bytes = max_profile_upload_bytes
     app.state.debug = debug
     app.state.mode = mode
+
+    @app.middleware("http")
+    async def redact_external_response_paths(
+        request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        response = await call_next(request)
+        content_type = response.headers.get("content-type", "").split(";", 1)[0]
+        if mode != "external" or content_type != "application/json":
+            return response
+        body = getattr(response, "body", None)
+        streamed = not isinstance(body, bytes)
+        if streamed:
+            body_iterator = getattr(response, "body_iterator", None)
+            if body_iterator is None:
+                return response
+            body = b"".join([chunk async for chunk in body_iterator])
+        try:
+            payload = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            if not streamed:
+                return response
+            return Response(
+                content=body,
+                status_code=response.status_code,
+                headers=dict(response.headers),
+                background=response.background,
+            )
+        sanitized = _sanitize_server_path_text(payload)
+        if sanitized == payload:
+            if not streamed:
+                return response
+            return Response(
+                content=body,
+                status_code=response.status_code,
+                headers=dict(response.headers),
+                background=response.background,
+            )
+        headers = {
+            name: value
+            for name, value in response.headers.items()
+            if name.casefold() not in {"content-length", "content-type"}
+        }
+        return JSONResponse(
+            content=sanitized,
+            status_code=response.status_code,
+            headers=headers,
+            background=response.background,
+        )
+
     app.state.allowed_hosts = tuple(allowed_hosts)
     app.state.trusted_proxies = tuple(trusted_proxies)
     app.state.allowed_roots = tuple(allowed_roots)
+    path_reference_mode = (
+        "local-paths"
+        if mode == "managed-local"
+        else "authorized-paths-and-ids"
+        if allow_server_path_references
+        else "ids-only"
+    )
+    app.state.path_reference_mode = path_reference_mode
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(origins),
@@ -380,6 +499,12 @@ def create_app(
     if mode == "external":
         app.add_middleware(ExternalRequestPolicyMiddleware, allowed_hosts=allowed_hosts)
 
+        app.add_middleware(
+            PathReferenceMiddleware,
+            allowed_roots=allowed_roots,
+            enabled=allow_server_path_references,
+        )
+
     @app.exception_handler(Exception)
     async def handle_unexpected_error(
         request: Request, error: Exception
@@ -389,10 +514,10 @@ def create_app(
             _LOG.exception("Unhandled local API request failure")
         else:
             _LOG.error("Unhandled local API request failure: %s", type(error).__name__)
-        return JSONResponse(
-            status_code=500,
-            content={"error": json_value(error_view(error))},
-        )
+        error_data = error_view(error).to_dict()
+        if error_data["code"] is None:
+            error_data["code"] = "internal_error"
+        return JSONResponse(status_code=500, content={"error": json_value(error_data)})
 
     @app.exception_handler(RequestValidationError)
     async def handle_request_validation_error(
@@ -421,6 +546,13 @@ def create_app(
     ) -> JSONResponse:
         del request
         return _http_error_response(error.status_code)
+
+    @app.exception_handler(TransferStorageLimitError)
+    async def handle_transfer_storage_limit(
+        request: Request, error: TransferStorageLimitError
+    ) -> JSONResponse:
+        del request
+        return _error_response(error, 413)
 
     @app.exception_handler(InputValidationError)
     @app.exception_handler(CatalogSelectionError)
@@ -511,31 +643,51 @@ def create_app(
             audiobook_capabilities=lambda: app_services.audiobook.capabilities(),
             runtime_status=runtime_status,
             mode=mode,
+            path_reference_mode=path_reference_mode,
             transfer_capabilities={
                 "source_upload": True,
                 "source_download": True,
                 "profile_upload": True,
                 "profile_download": True,
+                "profile_dependencies": False,
                 "artifact_download": True,
                 "g2lex_download": True,
             },
-            limits={
-                "source_upload_bytes": max_upload_bytes,
-                "profile_upload_bytes": max_profile_upload_bytes,
-                "g2lex_upload_bytes": max_pronunciation_upload_bytes,
-            },
+            limits=TransferLimitsResponseModel(
+                source_upload_bytes=max_upload_bytes,
+                source_storage_bytes=max_import_storage_bytes,
+                job_queue_size=effective_max_queued_jobs,
+                transfer_storage_bytes=effective_max_transfer_storage_bytes,
+                source_archive_members=(
+                    MAX_ARCHIVE_MEMBERS if mode == "external" else None
+                ),
+                source_archive_expanded_bytes=(
+                    MAX_ARCHIVE_EXPANDED_BYTES if mode == "external" else None
+                ),
+                source_archive_member_bytes=(
+                    MAX_ARCHIVE_MEMBER_BYTES if mode == "external" else None
+                ),
+                profile_upload_bytes=max_profile_upload_bytes,
+                g2lex_upload_bytes=max_pronunciation_upload_bytes,
+                source_retention_days=import_retention_days,
+            ),
         )
     )
     router.include_router(
         create_catalog_router(
             app_services.catalog,
             pronunciation_assets,
+            mode=mode,
             max_pronunciation_upload_bytes=max_pronunciation_upload_bytes,
         )
     )
     router.include_router(create_document_router(document_readio))
-    router.include_router(create_profile_router(document_readio, pronunciation_assets))
-    router.include_router(create_speech_router(document_readio, pronunciation_assets))
+    router.include_router(
+        create_profile_router(document_readio, pronunciation_assets, mode=mode)
+    )
+    router.include_router(
+        create_speech_router(document_readio, pronunciation_assets, mode=mode)
+    )
 
     @router.post("/sources/inspect", response_model=BookInspectionResponseModel)
     def inspect_source(body: SourceInspectRequest) -> object:
@@ -545,7 +697,10 @@ def create_app(
         inspection = app_services.audiobook.inspect_book(path)
         if inspection.kind != "book":
             raise InputValidationError("Source is not a supported audiobook book.")
-        return json_value(inspection)
+        projected = json_value(inspection)
+        if not isinstance(projected, dict):
+            raise TypeError("Source inspection must serialize to an object.")
+        return _external_safe_view(projected, mode=mode)
 
     @router.post("/sources/import", response_model=SourceImportResponseModel)
     async def import_source(file: Annotated[UploadFile, File()]) -> dict[str, object]:
@@ -554,7 +709,10 @@ def create_app(
             app_services,
             imports_dir,
             max_upload_bytes=max_upload_bytes,
+            max_storage_bytes=max_import_storage_bytes,
+            upload_lock=import_upload_lock,
             retention_days=import_retention_days,
+            validate_archives=mode == "external",
         )
 
     @router.post(
@@ -570,7 +728,10 @@ def create_app(
             app_services,
             imports_dir,
             max_upload_bytes=max_upload_bytes,
+            max_storage_bytes=max_import_storage_bytes,
+            upload_lock=import_upload_lock,
             retention_days=import_retention_days,
+            validate_archives=mode == "external",
         )
         source_id = str(uploaded["source_id"])
         record = _source_import_record(source_id, imports_dir)
@@ -654,6 +815,8 @@ def create_app(
                     kind=kind,
                     inspect=inspect_profile,
                 )
+            except InputValidationError:
+                raise
             except Exception as error:
                 normalized = normalize_readio_error(
                     error, category="profile upload validation failure"
@@ -717,11 +880,16 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail="Imported source not found.")
         directory, _ = record
+        if jobs.active_source_import_in_use(directory):
+            raise OperationConflictError("Source import is in use by an active job.")
         shutil.rmtree(directory)
         return {"source_id": source_id, "deleted": True}
 
     @router.post("/setup/resolve", response_model=SetupResolutionResponseModel)
     def resolve_setup(body: JobSubmissionModel) -> dict[str, object]:
+        require_external_offline(
+            mode, offline=body.request.offline, refresh=body.request.refresh
+        )
         request = _request_for_import(
             _audiobook_request_for_mode(
                 body.request,
@@ -729,6 +897,7 @@ def create_app(
                 imports_dir=imports_dir,
                 profile_store=profile_store,
                 assets=pronunciation_assets,
+                allow_server_path_references=allow_server_path_references,
             ),
             imports_dir,
             state,
@@ -765,6 +934,7 @@ def create_app(
                 imports_dir=imports_dir,
                 profile_store=profile_store,
                 assets=pronunciation_assets,
+                allow_server_path_references=allow_server_path_references,
             ),
             imports_dir,
             state,
@@ -797,6 +967,9 @@ def create_app(
         offline: bool = False,
         refresh: bool = False,
     ) -> object:
+        require_external_offline(
+            mode, offline=offline, refresh=refresh, available=available
+        )
         return json_value(
             app_services.resources.models(
                 engine=engine,
@@ -826,6 +999,9 @@ def create_app(
             raise HTTPException(
                 status_code=503, detail="Engine model operations are unavailable."
             )
+        require_external_resource_operation(
+            mode, action=body.action, source=body.source
+        )
         if body.action in {"install", "update", "remove"}:
             active_job = jobs.active_job()
             if active_job is not None:
@@ -863,6 +1039,7 @@ def create_app(
 
     @router.post("/resources/spacy/ensure", response_model=SpacyModelResponseModel)
     def ensure_spacy_model(body: SpacyEnsureRequest) -> object:
+        require_external_offline(mode, offline=body.offline, refresh=False)
         return json_value(
             app_services.catalog.ensure_spacy_model(
                 body.language, body.tier, offline=body.offline
@@ -1108,6 +1285,7 @@ def create_app(
         request = replace(
             request, new_variant=preparation.paths.variant_key is not None
         )
+        require_external_offline(mode, offline=request.offline, refresh=request.refresh)
         _, overrides = narrations.request_for_render(paths, narration_id)
         request = _request_for_import(
             request,
@@ -1221,6 +1399,9 @@ def create_app(
 
     @router.post("/jobs", status_code=202, response_model=JobCreateResponseModel)
     def create_job(body: JobSubmissionModel) -> dict[str, str]:
+        require_external_offline(
+            mode, offline=body.request.offline, refresh=body.request.refresh
+        )
         request = _request_for_import(
             _audiobook_request_for_mode(
                 body.request,
@@ -1228,6 +1409,7 @@ def create_app(
                 imports_dir=imports_dir,
                 profile_store=profile_store,
                 assets=pronunciation_assets,
+                allow_server_path_references=allow_server_path_references,
             ),
             imports_dir,
             state,
@@ -1242,17 +1424,25 @@ def create_app(
         "/document-jobs", status_code=202, response_model=JobCreateResponseModel
     )
     def create_document_job(body: DocumentJobSubmissionModel) -> dict[str, str]:
-        request = _prepare_document_job_request(
-            _document_request_for_mode(
-                body.request,
-                mode=mode,
-                imports_dir=imports_dir,
-                profile_store=profile_store,
-            ),
-            document_readio,
+        resolved = _document_request_for_mode(
+            body.request,
+            mode=mode,
             imports_dir=imports_dir,
-            state_dir=state,
+            profile_store=profile_store,
+            allow_server_path_references=allow_server_path_references,
         )
+        context = (
+            server_managed_paths()
+            if mode == "external" and body.request.source_id is not None
+            else nullcontext()
+        )
+        with context:
+            request = _prepare_document_job_request(
+                resolved,
+                document_readio,
+                imports_dir=imports_dir,
+                state_dir=state,
+            )
         record = jobs.submit_document(request)
         return {"id": record.id, "state": record.state.value}
 
@@ -1297,14 +1487,19 @@ def create_app(
         response_model=TransferArtifactResponseModel,
     )
     def transfer_artifact_status(artifact_id: str) -> dict[str, object]:
-        job, path = _completed_job_artifact(jobs, artifact_id)
-        size = path.stat().st_size
+        job, path = _completed_job_artifact(
+            jobs,
+            artifact_id,
+            allowed_roots=allowed_roots if mode == "external" else (),
+        )
+        size, digest = _file_metadata(path)
         filename = _safe_filename(path.name)
         return {
             "artifact_id": job.id,
             "job_id": job.id,
             "filename": filename,
             "size": size,
+            "sha256": digest,
             "media_type": _download_media_type(filename),
             "created_at": (job.finished_at or job.created_at).isoformat(),
         }
@@ -1323,7 +1518,11 @@ def create_app(
         },
     )
     def download_transfer_artifact(artifact_id: str) -> FileResponse:
-        _, path = _completed_job_artifact(jobs, artifact_id)
+        _, path = _completed_job_artifact(
+            jobs,
+            artifact_id,
+            allowed_roots=allowed_roots if mode == "external" else (),
+        )
         filename = _safe_filename(path.name)
         return FileResponse(
             path,
@@ -1350,6 +1549,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="Job not found.") from None
         except InputValidationError as error:
             raise HTTPException(status_code=400, detail=str(error)) from None
+        except JobQueueFullError:
+            raise
         except OperationConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
         return {"id": record.id, "state": record.state.value}
@@ -1533,7 +1734,7 @@ def _http_error_response(status: int) -> JSONResponse:
         404: ("NotFoundError", "The requested resource was not found.", "not_found"),
         413: (
             "UploadTooLargeError",
-            "Uploaded source exceeds the size limit.",
+            "Uploaded file exceeds the configured size limit.",
             "upload_too_large",
         ),
     }
@@ -1555,8 +1756,8 @@ def _error_response(error: Exception, status: int) -> JSONResponse:
     error_data = error_view(error).to_dict()
     if error_data["category"] is None:
         error_data["category"] = "request"
-    if error_data["code"] is None and status == 400:
-        error_data["code"] = "invalid_request"
+    if error_data["code"] is None:
+        error_data["code"] = "invalid_request" if status == 400 else f"http_{status}"
     return JSONResponse(status_code=status, content={"error": error_data})
 
 
@@ -1639,6 +1840,23 @@ def cleanup_imports(
         created_at = _metadata_created_at(metadata)
         if created_at is not None and created_at < cutoff:
             shutil.rmtree(directory)
+
+
+def _import_storage_bytes(imports_dir: Path) -> int:
+    total = 0
+    for directory in imports_dir.iterdir():
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        metadata = _read_source_metadata(directory)
+        if metadata is None:
+            continue
+        try:
+            source_info = (directory / str(metadata["filename"])).lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(source_info.st_mode):
+            total += source_info.st_size
+    return total
 
 
 def _read_source_metadata(directory: Path) -> dict[str, object] | None:
@@ -1759,7 +1977,10 @@ def _source_import_record(
 
 
 def _completed_job_artifact(
-    job_manager: JobManager, artifact_id: str
+    job_manager: JobManager,
+    artifact_id: str,
+    *,
+    allowed_roots: Sequence[Path] = (),
 ) -> tuple[JobRecord, Path]:
     job = _get_job_record(job_manager, artifact_id)
     if job.state is not JobState.COMPLETED or job.output is None:
@@ -1767,7 +1988,12 @@ def _completed_job_artifact(
     path = job.output
     if path.is_symlink() or not path.is_file():
         raise HTTPException(status_code=404, detail="Completed artifact not found.")
-    return job, path.resolve(strict=True)
+    resolved = path.resolve(strict=True)
+    if allowed_roots and not any(
+        _path_is_within(resolved, root) for root in allowed_roots
+    ):
+        raise HTTPException(status_code=404, detail="Completed artifact not found.")
+    return job, resolved
 
 
 def _source_transfer_view(
@@ -1917,7 +2143,7 @@ def _prepare_document_job_request(
         if plan.output is None:
             _require_executable_document_plan(plan, request)
             raise InputValidationError("Readio did not select a document output path.")
-        output = Path(plan.output)
+        output = request_path(plan.output)
         if imported is not None:
             output = state_dir / "outputs" / imported.name / output.name
             try:
@@ -1961,7 +2187,7 @@ def _require_executable_document_plan(
             "Document source and profile references are required."
         )
     if plan.output is not None:
-        output = Path(plan.output).expanduser()
+        output = request_path(plan.output)
         protected_inputs = (request_path(request.source), request_path(request.profile))
         if output.resolve() in {path.resolve() for path in protected_inputs}:
             raise InputValidationError(
@@ -1982,7 +2208,7 @@ def _require_executable_document_plan(
         return
     if (
         plan.output is not None
-        and Path(plan.output).exists()
+        and request_path(plan.output).exists()
         and not request.replace_output
     ):
         raise OperationConflictError(
@@ -2152,26 +2378,38 @@ def _audiobook_request_for_mode(
     imports_dir: Path,
     profile_store: ProfileTransferStore,
     assets: PronunciationAssetStore,
+    allow_server_path_references: bool = False,
 ) -> AudiobookRequest:
+    has_paths = any(
+        value is not None
+        for value in (
+            model.source,
+            model.project,
+            model.output,
+            model.speech_profile,
+            model.cover,
+            model.metadata.cover,
+        )
+    )
     if mode == "external":
-        if (
-            model.source is not None
-            or model.project is not None
-            or model.output is not None
-            or model.speech_profile is not None
-            or model.cover is not None
-            or model.metadata.cover is not None
-        ):
-            raise InputValidationError(
-                "External audiobook requests use source and profile IDs, not local paths."
+        has_ids = model.source_id is not None or model.speech_profile_id is not None
+        if has_ids and has_paths:
+            raise PathReferenceError(
+                "External audiobook requests cannot mix resource IDs and server paths.",
+                code="mixed_resource_references",
             )
-        if model.source_id is None:
-            raise InputValidationError(
-                "An external audiobook request requires source_id."
+        if has_paths and not allow_server_path_references:
+            raise PathReferenceError(
+                "External audiobook requests use portable resource IDs, not server paths.",
+                code="path_reference_disabled",
             )
-        updates: dict[str, object] = {
-            "source": str(_source_path_for_id(model.source_id, imports_dir))
-        }
+        if model.source_id is None and model.source is None:
+            raise InputValidationError(
+                "An external audiobook request requires a source."
+            )
+        updates: dict[str, object] = {}
+        if model.source_id is not None:
+            updates["source"] = str(_source_path_for_id(model.source_id, imports_dir))
         if model.speech_profile_id is not None:
             profile = profile_store.get(model.speech_profile_id)
             if profile is None or profile.kind != "speech":
@@ -2179,7 +2417,10 @@ def _audiobook_request_for_mode(
                     "Speech profile ID is invalid or unavailable."
                 )
             updates["speech_profile"] = str(profile.path)
-        resolved = model.model_copy(update=updates)
+        resolved = model.model_copy(update=updates) if updates else model
+        if has_ids:
+            with server_managed_paths():
+                return application_request(resolved, assets=assets)
     else:
         if model.source_id is not None or model.speech_profile_id is not None:
             raise InputValidationError(
@@ -2195,6 +2436,7 @@ def _document_request_for_mode(
     mode: ServerMode,
     imports_dir: Path,
     profile_store: ProfileTransferStore,
+    allow_server_path_references: bool = False,
 ) -> DocumentPreflightRequest:
     if mode != "external":
         if request.source_id is not None or request.profile_id is not None:
@@ -2202,25 +2444,39 @@ def _document_request_for_mode(
                 "Transfer IDs are available only in external mode."
             )
         return request
-    if request.bundle is not None or request.output is not None:
-        raise InputValidationError(
-            "External document requests use server-managed output locations."
+    has_ids = request.source_id is not None or request.profile_id is not None
+    path_values = (request.source, request.profile, request.bundle, request.output)
+    has_paths = any(value is not None for value in path_values)
+    if has_ids:
+        if has_paths:
+            raise PathReferenceError(
+                "External document requests cannot mix resource IDs and server paths.",
+                code="mixed_resource_references",
+            )
+        if request.source_id is None or request.profile_id is None:
+            raise InputValidationError(
+                "External document requests require source_id and profile_id."
+            )
+        source = _source_path_for_id(request.source_id, imports_dir)
+        profile = profile_store.get(request.profile_id)
+        if profile is None or profile.kind != "voice":
+            raise InputValidationError("Voice profile ID is invalid or unavailable.")
+        return request.model_copy(
+            update={"source": str(source), "profile": str(profile.path)}
         )
-    if request.source is not None or request.profile is not None:
-        raise InputValidationError(
-            "External document requests use source_id and profile_id, not local paths."
+    if not allow_server_path_references:
+        raise PathReferenceError(
+            "External document requests use source_id and profile_id, not server paths.",
+            code="path_reference_disabled",
         )
-    if request.source_id is None or request.profile_id is None:
+    if request.source is None or request.profile is None:
         raise InputValidationError(
-            "External document requests require source_id and profile_id."
+            "External document requests require a source and voice profile."
         )
-    source = _source_path_for_id(request.source_id, imports_dir)
-    profile = profile_store.get(request.profile_id)
-    if profile is None or profile.kind != "voice":
-        raise InputValidationError("Voice profile ID is invalid or unavailable.")
-    return request.model_copy(
-        update={"source": str(source), "profile": str(profile.path)}
-    )
+    for value in path_values:
+        if value is not None:
+            request_path(value)
+    return request
 
 
 def _preview_project_path(
@@ -2264,7 +2520,8 @@ def _request_for_import(
         output=output,
     )
     if claim:
-        _claim_source_import(request.source, imports_dir)
+        with server_managed_paths():
+            _claim_source_import(request_path(request.source), imports_dir)
     if create_output_parent and default_output:
         output.parent.mkdir(parents=True, exist_ok=True)
     return selected
@@ -2276,7 +2533,39 @@ async def _import_source(
     imports_dir: Path,
     *,
     max_upload_bytes: int,
+    max_storage_bytes: int,
     retention_days: int,
+    upload_lock: Lock,
+    validate_archives: bool,
+) -> dict[str, object]:
+    await run_in_threadpool(upload_lock.acquire)
+    try:
+        available_bytes = max_storage_bytes - _import_storage_bytes(imports_dir)
+        if available_bytes <= 0:
+            await upload.close()
+            raise HTTPException(
+                status_code=413, detail="Source storage quota exceeded."
+            )
+        return await _write_source_upload(
+            upload,
+            services,
+            imports_dir,
+            max_upload_bytes=min(max_upload_bytes, available_bytes),
+            retention_days=retention_days,
+            validate_archives=validate_archives,
+        )
+    finally:
+        upload_lock.release()
+
+
+async def _write_source_upload(
+    upload: UploadFile,
+    services: ApplicationServices,
+    imports_dir: Path,
+    *,
+    max_upload_bytes: int,
+    retention_days: int,
+    validate_archives: bool,
 ) -> dict[str, object]:
     source_id = str(uuid.uuid4())
     directory = imports_dir / source_id
@@ -2306,6 +2595,8 @@ async def _import_source(
                     )
                 target.write(chunk)
         metadata["size"] = size
+        if validate_archives:
+            validate_source_archive(path)
         metadata["sha256"] = digest.hexdigest()
         _write_source_metadata(directory, metadata)
         inspection = await run_in_threadpool(services.audiobook.inspect_book, path)

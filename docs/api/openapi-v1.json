@@ -12235,6 +12235,10 @@
           "g2lex_download": {
             "type": "boolean",
             "title": "G2Lex Download"
+          },
+          "profile_dependencies": {
+            "type": "boolean",
+            "title": "Profile Dependencies"
           }
         },
         "additionalProperties": false,
@@ -12245,7 +12249,8 @@
           "profile_upload",
           "profile_download",
           "artifact_download",
-          "g2lex_download"
+          "g2lex_download",
+          "profile_dependencies"
         ],
         "title": "PortableTransferCapabilitiesModel"
       },
@@ -13691,7 +13696,8 @@
             "type": "string",
             "enum": [
               "local-paths",
-              "ids-and-paths"
+              "ids-only",
+              "authorized-paths-and-ids"
             ],
             "title": "Path Reference Mode"
           },
@@ -13699,11 +13705,7 @@
             "$ref": "#/components/schemas/PortableTransferCapabilitiesModel"
           },
           "limits": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "type": "object",
-            "title": "Limits"
+            "$ref": "#/components/schemas/TransferLimitsResponseModel"
           }
         },
         "additionalProperties": false,
@@ -14976,6 +14978,10 @@
             "type": "integer",
             "title": "Size"
           },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256"
+          },
           "media_type": {
             "type": "string",
             "title": "Media Type"
@@ -14992,10 +14998,95 @@
           "job_id",
           "filename",
           "size",
+          "sha256",
           "media_type",
           "created_at"
         ],
         "title": "TransferArtifactResponseModel"
+      },
+      "TransferLimitsResponseModel": {
+        "properties": {
+          "source_upload_bytes": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Source Upload Bytes"
+          },
+          "source_storage_bytes": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Source Storage Bytes"
+          },
+          "job_queue_size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Queue Size"
+          },
+          "transfer_storage_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Transfer Storage Bytes"
+          },
+          "source_archive_members": {
+            "anyOf": [
+              {"type": "integer", "minimum": 1.0},
+              {"type": "null"}
+            ],
+            "title": "Source Archive Members"
+          },
+          "source_archive_expanded_bytes": {
+            "anyOf": [
+              {"type": "integer", "minimum": 1.0},
+              {"type": "null"}
+            ],
+            "title": "Source Archive Expanded Bytes"
+          },
+          "source_archive_member_bytes": {
+            "anyOf": [
+              {"type": "integer", "minimum": 1.0},
+              {"type": "null"}
+            ],
+            "title": "Source Archive Member Bytes"
+          },
+          "profile_upload_bytes": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Profile Upload Bytes"
+          },
+          "g2lex_upload_bytes": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "G2Lex Upload Bytes"
+          },
+          "source_retention_days": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Source Retention Days"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_upload_bytes",
+          "source_storage_bytes",
+          "profile_upload_bytes",
+          "g2lex_upload_bytes",
+          "source_retention_days"
+        ],
+        "title": "TransferLimitsResponseModel"
       },
       "TransferProfileResponseModel": {
         "properties": {

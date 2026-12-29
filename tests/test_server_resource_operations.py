@@ -5,9 +5,9 @@ from threading import Event, Lock
 from time import monotonic, sleep
 
 import pytest
-
 from ttsforge.application.errors import ResourceValidationError, WorkflowFailureError
 from ttsforge.application.models import EngineModelView
+
 from ttsforge_server.resource_operations import ResourceOperationManager
 
 

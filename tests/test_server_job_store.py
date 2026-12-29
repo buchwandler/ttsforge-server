@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from ttsforge_server.job_store import SqliteJobStore, StoredJob, StoredJobEvent
-from ttsforge_server.models import JobStatusResponseModel
+from ttsforge_server.jobs import JobManager, JobQueueFullError
+from ttsforge_server.models import DocumentPreflightRequest, JobStatusResponseModel
 
 
 def _job(job_id: str) -> StoredJob:
@@ -209,3 +213,46 @@ def test_job_status_serializes_kind_tagged_document_result() -> None:
     assert serialized["kind"] == "document"
     assert serialized["result"]["variant"] == "cast-a"
     assert serialized["retry_of"] == "original-document-job"
+
+
+def test_job_manager_worker_environment_uses_configured_roots(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path / "allowed"
+    root.mkdir()
+    monkeypatch.setenv("TTSFORGE_WORKER_ALLOWED_ROOTS", "inherited-value")
+    manager = JobManager(allowed_roots=(root,))
+    try:
+        environment = manager._worker_environment()
+    finally:
+        manager.shutdown()
+
+    assert json.loads(environment["TTSFORGE_WORKER_ALLOWED_ROOTS"]) == [
+        str(root.resolve())
+    ]
+
+    managed_manager = JobManager()
+    try:
+        assert (
+            "TTSFORGE_WORKER_ALLOWED_ROOTS" not in managed_manager._worker_environment()
+        )
+    finally:
+        managed_manager.shutdown()
+
+
+def test_job_manager_rejects_submission_when_queue_is_full(tmp_path: Path) -> None:
+    manager = JobManager(max_queued_jobs=1)
+    request = DocumentPreflightRequest(
+        source=str(tmp_path / "document.ssmd"),
+        profile=str(tmp_path / "voice.toml"),
+    )
+    try:
+        with manager._condition:
+            manager._queue.append("already-queued")
+            with pytest.raises(JobQueueFullError) as error:
+                manager.submit_document(request)
+            manager._queue.clear()
+    finally:
+        manager.shutdown()
+
+    assert error.value.code == "job_queue_full"

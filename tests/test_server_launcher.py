@@ -62,6 +62,10 @@ def test_server_command_uses_shared_launcher_and_options(
             "allowed_hosts": (),
             "trusted_proxies": (),
             "allowed_roots": (),
+            "allow_server_path_references": False,
+            "max_import_storage_bytes": 8 * 1024 * 1024 * 1024,
+            "max_queued_jobs": None,
+            "max_transfer_storage_bytes": None,
             "log_level": "warning",
             "debug": True,
         }
@@ -153,6 +157,7 @@ def test_ipv6_loopback_listener_uses_ipv6_family() -> None:
 
 
 @pytest.mark.parametrize("entrypoint", ["module", "console"])
+@pytest.mark.integration
 def test_server_entrypoints_port_zero_emit_readiness_after_startup(
     tmp_path: Path, entrypoint: str
 ) -> None:

@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from ttsforge.application import CatalogSelectionError, InputValidationError
 from ttsforge.application.serialization import json_value
 
+from ..config import ServerMode
 from ..models import (
     EngineChoiceResponseModel,
     EngineOptionResponseModel,
@@ -18,6 +19,7 @@ from ..models import (
     VoiceChoiceResponseModel,
 )
 from ..pronunciation_assets import PronunciationAssetStore, redact_server_path_text
+from ..provider_policy import require_external_offline
 
 
 def create_catalog_router(
@@ -25,6 +27,7 @@ def create_catalog_router(
     assets: PronunciationAssetStore,
     *,
     max_pronunciation_upload_bytes: int,
+    mode: ServerMode,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -39,6 +42,7 @@ def create_catalog_router(
         offline: bool = False,
         refresh: bool = False,
     ) -> object:
+        require_external_offline(mode, offline=offline, refresh=refresh)
         return json_value(
             catalog.targets(
                 engine=engine,
@@ -56,6 +60,7 @@ def create_catalog_router(
         offline: bool = False,
         refresh: bool = False,
     ) -> object:
+        require_external_offline(mode, offline=offline, refresh=refresh)
         target_views = catalog.targets(
             engine=engine,
             language=language,
@@ -92,6 +97,7 @@ def create_catalog_router(
         refresh: bool = False,
         preference: Literal["auto", "installed-only"] = "auto",
     ) -> object:
+        require_external_offline(mode, offline=offline, refresh=refresh)
         result = catalog.list_lexicons(
             engine=engine,
             language=language,
@@ -112,6 +118,7 @@ def create_catalog_router(
         refresh: bool = False,
         preference: Literal["auto", "installed-only"] = "auto",
     ) -> object:
+        require_external_offline(mode, offline=offline, refresh=refresh)
         result = catalog.inspect_lexicon(
             selector,
             engine=engine,

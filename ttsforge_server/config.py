@@ -14,6 +14,10 @@ from urllib.parse import urlsplit
 
 ServerMode = Literal["managed-local", "external"]
 
+DEFAULT_MAX_IMPORT_STORAGE_BYTES = 8 * 1024 * 1024 * 1024
+DEFAULT_MAX_QUEUED_JOBS = 100
+DEFAULT_MAX_TRANSFER_STORAGE_BYTES = 1024 * 1024 * 1024
+
 
 @dataclass(frozen=True, slots=True)
 class ServerConfiguration:
@@ -26,6 +30,10 @@ class ServerConfiguration:
     allowed_hosts: tuple[str, ...]
     trusted_proxies: tuple[str, ...]
     allowed_roots: tuple[Path, ...]
+    allow_server_path_references: bool
+    max_import_storage_bytes: int
+    max_queued_jobs: int | None
+    max_transfer_storage_bytes: int | None
 
 
 def resolve_server_configuration(
@@ -40,6 +48,10 @@ def resolve_server_configuration(
     allowed_hosts: Sequence[str] | None = None,
     trusted_proxies: Sequence[str] | None = None,
     allowed_roots: Sequence[Path] | None = None,
+    allow_server_path_references: bool | None = None,
+    max_import_storage_bytes: int | None = None,
+    max_queued_jobs: int | None = None,
+    max_transfer_storage_bytes: int | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> ServerConfiguration:
     environment = os.environ if environ is None else environ
@@ -81,10 +93,72 @@ def resolve_server_configuration(
         "TTSFORGE_ALLOWED_ROOTS",
         separator=os.pathsep,
     )
+    allow_path_references = (
+        allow_server_path_references
+        if allow_server_path_references is not None
+        else _parse_bool(
+            environment.get("TTSFORGE_ALLOW_SERVER_PATH_REFERENCES", "false"),
+            "TTSFORGE_ALLOW_SERVER_PATH_REFERENCES",
+        )
+    )
 
+    selected_max_import_storage_bytes = max_import_storage_bytes
+    if selected_max_import_storage_bytes is None:
+        raw_storage_limit = environment.get("TTSFORGE_MAX_IMPORT_STORAGE_BYTES")
+        try:
+            selected_max_import_storage_bytes = (
+                DEFAULT_MAX_IMPORT_STORAGE_BYTES
+                if raw_storage_limit is None
+                else int(raw_storage_limit)
+            )
+        except ValueError as error:
+            raise ValueError(
+                "TTSFORGE_MAX_IMPORT_STORAGE_BYTES must be an integer"
+            ) from error
+    if selected_max_import_storage_bytes <= 0:
+        raise ValueError("maximum imported source storage must be positive")
+    selected_max_queued_jobs = max_queued_jobs
+    if selected_max_queued_jobs is None:
+        raw_queue_limit = environment.get("TTSFORGE_MAX_QUEUED_JOBS")
+        if raw_queue_limit is None:
+            selected_max_queued_jobs = (
+                DEFAULT_MAX_QUEUED_JOBS if selected_mode == "external" else None
+            )
+        else:
+            try:
+                selected_max_queued_jobs = int(raw_queue_limit)
+            except ValueError as error:
+                raise ValueError(
+                    "TTSFORGE_MAX_QUEUED_JOBS must be an integer"
+                ) from error
+    if selected_max_queued_jobs is not None and selected_max_queued_jobs < 1:
+        raise ValueError("maximum queued jobs must be positive")
+    selected_max_transfer_storage_bytes = max_transfer_storage_bytes
+    if selected_max_transfer_storage_bytes is None:
+        raw_transfer_limit = environment.get("TTSFORGE_MAX_TRANSFER_STORAGE_BYTES")
+        if raw_transfer_limit is None:
+            selected_max_transfer_storage_bytes = (
+                DEFAULT_MAX_TRANSFER_STORAGE_BYTES
+                if selected_mode == "external"
+                else None
+            )
+        else:
+            try:
+                selected_max_transfer_storage_bytes = int(raw_transfer_limit)
+            except ValueError as error:
+                raise ValueError(
+                    "TTSFORGE_MAX_TRANSFER_STORAGE_BYTES must be an integer"
+                ) from error
+    if (
+        selected_max_transfer_storage_bytes is not None
+        and selected_max_transfer_storage_bytes < 1
+    ):
+        raise ValueError("maximum transfer storage must be positive")
     if selected_mode == "managed-local":
         if token_file is not None or environment.get("TTSFORGE_TOKEN_FILE"):
             raise ValueError("token files are only supported in external mode")
+        if allow_path_references:
+            raise ValueError("server path references require external mode")
         if hosts or proxies or roots:
             raise ValueError("host, proxy, and root restrictions require external mode")
         selected_token = (
@@ -102,6 +176,10 @@ def resolve_server_configuration(
             allowed_hosts=(),
             trusted_proxies=(),
             allowed_roots=(),
+            allow_server_path_references=False,
+            max_import_storage_bytes=selected_max_import_storage_bytes,
+            max_queued_jobs=selected_max_queued_jobs,
+            max_transfer_storage_bytes=selected_max_transfer_storage_bytes,
         )
 
     if selected_port == 0:
@@ -146,6 +224,10 @@ def resolve_server_configuration(
         allowed_hosts=normalized_hosts,
         trusted_proxies=normalized_proxies,
         allowed_roots=normalized_roots,
+        allow_server_path_references=allow_path_references,
+        max_import_storage_bytes=selected_max_import_storage_bytes,
+        max_queued_jobs=selected_max_queued_jobs,
+        max_transfer_storage_bytes=selected_max_transfer_storage_bytes,
     )
 
 
@@ -199,6 +281,15 @@ def validate_external_configuration(
         normalized_roots,
         normalized_state_dir,
     )
+
+
+def _parse_bool(value: str, name: str) -> bool:
+    normalized = value.strip().casefold()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    raise ValueError(f"{name} must be true or false")
 
 
 def _select_values(

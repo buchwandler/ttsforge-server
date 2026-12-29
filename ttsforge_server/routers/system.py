@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 from fastapi import APIRouter
 from ttsforge.application.serialization import json_value
@@ -12,6 +13,7 @@ from ..models import (
     RuntimeStatusResponseModel,
     ServerCapabilitiesResponseModel,
     SystemResponseModel,
+    TransferLimitsResponseModel,
 )
 
 
@@ -23,9 +25,10 @@ def create_system_router(
     capabilities: dict[str, bool],
     audiobook_capabilities: Callable[[], object],
     runtime_status: Callable[[], dict[str, object]],
+    path_reference_mode: Literal["local-paths", "ids-only", "authorized-paths-and-ids"],
     mode: ServerMode,
     transfer_capabilities: dict[str, bool],
-    limits: dict[str, int],
+    limits: TransferLimitsResponseModel,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -46,9 +49,7 @@ def create_system_router(
         return {
             **capabilities_value,
             "mode": mode,
-            "path_reference_mode": (
-                "local-paths" if mode == "managed-local" else "ids-and-paths"
-            ),
+            "path_reference_mode": path_reference_mode,
             "transfers": transfer_capabilities,
             "limits": limits,
         }

@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import readio.api as readio_api
 from fastapi.testclient import TestClient
 from voicerender import renderprofile
@@ -13,6 +14,8 @@ from voicerender.engines.base import EngineSelection, RenderProfileFragment
 
 from ttsforge_server.app import create_app
 from ttsforge_server.jobs import JobManager
+
+pytestmark = pytest.mark.integration
 
 _AUTH = {"Authorization": "Bearer desktop-acceptance-token"}
 _FIXTURES = Path(__file__).parent / "fixtures"

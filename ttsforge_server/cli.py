@@ -73,6 +73,37 @@ def start(
             "--allowed-root", help="External-mode filesystem root. Repeat as needed."
         ),
     ] = None,
+    allow_server_path_references: Annotated[
+        bool,
+        typer.Option(
+            envvar="TTSFORGE_ALLOW_SERVER_PATH_REFERENCES",
+            help="Allow absolute paths inside configured external roots.",
+        ),
+    ] = False,
+    max_import_storage_bytes: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            envvar="TTSFORGE_MAX_IMPORT_STORAGE_BYTES",
+            help="Maximum total stored source-upload bytes.",
+        ),
+    ] = None,
+    max_queued_jobs: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            envvar="TTSFORGE_MAX_QUEUED_JOBS",
+            help="Maximum queued render jobs.",
+        ),
+    ] = None,
+    max_transfer_storage_bytes: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            envvar="TTSFORGE_MAX_TRANSFER_STORAGE_BYTES",
+            help="Maximum aggregate profile and pronunciation payload bytes.",
+        ),
+    ] = None,
     log_level: Annotated[
         Literal["critical", "error", "warning", "info", "debug", "trace"],
         typer.Option(),
@@ -92,6 +123,10 @@ def start(
             allowed_hosts=allowed_host,
             trusted_proxies=trusted_proxy,
             allowed_roots=allowed_root,
+            allow_server_path_references=allow_server_path_references,
+            max_import_storage_bytes=max_import_storage_bytes,
+            max_queued_jobs=max_queued_jobs,
+            max_transfer_storage_bytes=max_transfer_storage_bytes,
         )
     except ValueError as error:
         typer.echo(f"Invalid server configuration: {error}", err=True)
@@ -106,6 +141,10 @@ def start(
         allowed_hosts=configuration.allowed_hosts,
         trusted_proxies=configuration.trusted_proxies,
         allowed_roots=configuration.allowed_roots,
+        allow_server_path_references=configuration.allow_server_path_references,
+        max_import_storage_bytes=configuration.max_import_storage_bytes,
+        max_queued_jobs=configuration.max_queued_jobs,
+        max_transfer_storage_bytes=configuration.max_transfer_storage_bytes,
         log_level=log_level,
         debug=debug,
     )

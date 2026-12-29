@@ -7,11 +7,14 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import readio.api as readio_api
 from fastapi.testclient import TestClient
 
 from ttsforge_server.app import create_app
 from ttsforge_server.jobs import JobManager
+
+pytestmark = pytest.mark.integration
 
 _AUTH = {"Authorization": "Bearer document-job-token"}
 _FIXTURE = Path(__file__).parent / "fixtures" / "studio_job_contract.json"

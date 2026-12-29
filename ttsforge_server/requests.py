@@ -27,6 +27,7 @@ from .models import (
     SpeechSynthesizeRequestModel,
     VoiceProfileCreateRequest,
 )
+from .path_policy import request_path as _confined_request_path
 
 
 class PronunciationAssetResolver(Protocol):
@@ -324,8 +325,8 @@ def application_overrides(explicit_fields: list[str]) -> InputOverrides:
     return InputOverrides(frozenset(explicit_fields))
 
 
-def request_path(value: str) -> Path:
-    return Path(value).expanduser()
+def request_path(value: str | Path) -> Path:
+    return _confined_request_path(value)
 
 
 def _path(value: str | None) -> Path | None:

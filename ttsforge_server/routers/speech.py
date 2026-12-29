@@ -12,12 +12,14 @@ from ttsforge.application.errors import InputValidationError, WorkflowFailureErr
 from ttsforge.readio_backend import ReadioAPI as readio_api
 from ttsforge.readio_backend import normalize_readio_error
 
+from ..config import ServerMode
 from ..models import (
     SpeechInventoryRequestModel,
     SpeechInventoryResponseModel,
     SpeechSynthesizeRequestModel,
 )
 from ..pronunciation_assets import PronunciationAssetStore
+from ..provider_policy import require_external_offline
 from ..requests import (
     readio_speak_request,
     readio_speech_inventory_request,
@@ -28,7 +30,10 @@ _Result = TypeVar("_Result")
 
 
 def create_speech_router(
-    readio: readio_api.Readio, assets: PronunciationAssetStore
+    readio: readio_api.Readio,
+    assets: PronunciationAssetStore,
+    *,
+    mode: ServerMode,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -37,6 +42,7 @@ def create_speech_router(
         response_model=SpeechInventoryResponseModel,
     )
     def inventory_speech(body: SpeechInventoryRequestModel) -> object:
+        require_external_offline(mode, offline=body.spacy == "off", refresh=False)
         source = _readable_source(body.source)
         inspection = _readio_call(
             lambda: readio.inspect_source(source),
@@ -71,6 +77,7 @@ def create_speech_router(
         },
     )
     def synthesize_speech(body: SpeechSynthesizeRequestModel) -> Response:
+        require_external_offline(mode, offline=body.offline, refresh=body.refresh)
         try:
             request = readio_speak_request(body, assets=assets)
             result = readio.synthesize(request)

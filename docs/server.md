@@ -44,7 +44,16 @@ All `/api/v1` endpoints except `/api/v1/health` require `Authorization: Bearer <
 
 The API accepts same-origin requests, the built-in Tauri origins `tauri://localhost`, `https://tauri.localhost`, and `http://tauri.localhost`, and additional origins explicitly supplied with repeatable `--allow-origin`. Wildcard origins are rejected and credentialed CORS is disabled.
 
-External-mode configuration is implemented for staged development, but external deployment is not supported yet. It enforces explicit token-file, origin, host, proxy, state-root, and HTTPS-proxy settings. Portable ID transfers, operation-level filesystem confinement, resource and provider restrictions, and container hardening remain incomplete. Do not expose external mode to a reachable network; keep managed-local on loopback until the full release gate passes.
+External mode is implemented for staged development but is not approved for network exposure. It requires a token file, explicit origins, allowed hosts, trusted proxy CIDRs, allowed roots, an absolute owner-only state directory inside an allowed root, and a fixed nonzero port. POSIX startup rejects existing state directories with group or world permissions. See [the external deployment contract](external-deployment-contract.md) for the current route contract, effective limits, path-reference policy, and blocked release gates. Keep path references disabled by default and keep managed-local on loopback.
+
+
+### External IDs and transfers
+
+External capabilities report `ids-only` unless `--allow-server-path-references` / `TTSFORGE_ALLOW_SERVER_PATH_REFERENCES` is explicitly enabled. Transfer source and profile uploads return opaque IDs; completed job outputs are downloaded as artifacts addressed by the job ID. Upload and content endpoints require the bearer token and support streaming byte-range downloads.
+
+Current default limits are 2 GiB per source, 8 GiB total stored source payloads, 1 GiB aggregate profile and pronunciation payloads, 16 MiB per profile, 16 MiB per G2Lex asset, 10,000 ZIP members, 1 GiB declared expanded ZIP payload, 256 MiB per ZIP member, 100 queued jobs, and 30-day cleanup for unclaimed source imports. Capabilities report configurable quota values and the ZIP structural limits. Source and profile/pronunciation uploads serialize against per-process quota reservations; multiple server processes sharing one state directory are not coordinated. This is not a whole-state quota: other state and output/artifact storage remain unbounded. ZIP member paths cannot traverse; symlink, encrypted, and duplicate entries are rejected before parser use. This does not bound parser CPU/time or non-ZIP parser resource use. External catalog searches, voice-profile creation, audiobook jobs, and transient speech synthesis require offline mode; model installation and updates are disabled, custom model sources are rejected, and network-enabled NLP model selection is unavailable. Profile uploads currently store one file only, so voice-profile companion-file dependencies remain a release blocker.
+
+External mode is staged, not production-approved. The generated API schemas are in [`api/openapi-v1.json`](api/openapi-v1.json).
 
 The API can inspect and import local files. Keep managed-local mode on loopback and treat its bearer token as a local capability. Do not expose managed-local through a network interface or proxy it to an untrusted browser.
 
@@ -57,7 +66,7 @@ Named lexicons are discovered and inspected through `/api/v1/catalog/lexicons` a
 
 ## State and worker lifecycle
 
-The default state directory is `~/.local/state/ttsforge`. Uploaded sources are stored under `imports/<source_id>/<sanitized-filename>` with server-managed ownership metadata. Uploads are limited to 2 GiB. Startup cleanup removes only unclaimed imports older than the 30-day default retention period. Preflight and job submission claim imported sources; claimed sources are not removed by startup cleanup and can be explicitly deleted through the API.
+The default state directory is `~/.local/state/ttsforge`. Uploaded sources are stored under `imports/<source_id>/<sanitized-filename>` with server-managed ownership metadata. Uploads are limited to 2 GiB each and 8 GiB total source payload by default, configurable with `--max-import-storage-bytes` or `TTSFORGE_MAX_IMPORT_STORAGE_BYTES`. Profile and pronunciation payloads share a 1 GiB aggregate cap by default, configurable with `--max-transfer-storage-bytes` or `TTSFORGE_MAX_TRANSFER_STORAGE_BYTES`. External ZIP-based sources are checked for traversal, symlinks, encryption, duplicates, more than 10,000 members, more than 1 GiB declared expanded data, or any member larger than 256 MiB before parser use. Startup cleanup removes only unclaimed imports older than the 30-day default retention period. Preflight and job submission claim imported sources; claimed sources are not removed by startup cleanup and can be explicitly deleted through the API.
 
 Imports, managed projects, and outputs use separate directories. An imported source gets `projects/<source_id>` and `outputs/<source_id>/<source-basename>.m4b` as default project and output paths. Explicit client paths are preserved in managed-local mode. A direct local source path is not copied or owned by the server.
 

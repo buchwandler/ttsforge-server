@@ -23,6 +23,6 @@ python -m ttsforge_server start --port 8765
 Run bounded, read-only diagnostics with `ttsforge-server status` and `ttsforge-server doctor`. The integrated forms are `ttsforge server status` and `ttsforge server doctor`; see [`docs/server.md`](docs/server.md) for options and exit codes.
 
 
-The API preserves the v1 interface and existing managed-local state layout. Only `/api/v1/health` is public. Keep the service on loopback for local use. The managed-local launcher rejects non-loopback hosts. External deployment will use a separate explicit mode with additional security controls.
+The API preserves the v1 interface and existing managed-local state layout. `/api/v1/health` and `/openapi.json` contract metadata are public; other `/api/v1` routes require a bearer token. Keep the service on loopback for local use. The managed-local launcher rejects non-loopback hosts. External mode is available only for staged development and is not approved for network exposure or API v1 freeze. See the [external deployment contract](docs/external-deployment-contract.md) for its current limitations and release gates.
 
 See [`docs/server.md`](docs/server.md) for server operation details and [`docs/api/openapi-v1.json`](docs/api/openapi-v1.json) for the checked-in API schema.
